@@ -34,8 +34,10 @@
 
 use crate::detour::{Detour, DetourError};
 use crate::dsp::{Chain, Params};
+use crate::hwbp;
 use crate::log;
 use crate::pattern::{self, Scan};
+use crate::settings::HookMode;
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -78,6 +80,8 @@ pub struct Status {
     pub channels: u32,
     /// Sample rate the encoder reported, if the frame size made it inferable.
     pub sample_rate: u32,
+    /// Which redirection is live.
+    pub mode: HookMode,
 }
 
 static TARGET: AtomicUsize = AtomicUsize::new(0);
@@ -88,6 +92,8 @@ static PROCESSED: AtomicU64 = AtomicU64::new(0);
 static CHANNELS: AtomicU32 = AtomicU32::new(1);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static LAST_THREAD: AtomicU32 = AtomicU32::new(0);
+/// Which mode was installed: 0 inline, 1 breakpoint.
+static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The live parameters. The panel writes these; the encoder thread reads them.
 pub static PARAMS: Params = Params::new();
@@ -170,7 +176,24 @@ static LAST_BUDGET: AtomicI32 = AtomicI32::new(-1);
 static ENCODED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// `opus_encode`'s calling convention, argument for argument.
+///
+/// Split in two because the hardware-breakpoint path needs the re-arm to happen
+/// on the way out no matter which branch produced the result. The wrapper is
+/// three lines; the body is the work.
 unsafe extern "system" fn hooked_opus_encode(
+    st: *mut c_void,
+    pcm: *const i16,
+    frame_size: i32,
+    data: *mut u8,
+    max_bytes: i32,
+) -> i32 {
+    let result = opus_encode_body(st, pcm, frame_size, data, max_bytes);
+    // No-op unless a debug register is armed on this thread.
+    hwbp::rearm_current_thread();
+    result
+}
+
+unsafe fn opus_encode_body(
     st: *mut c_void,
     pcm: *const i16,
     frame_size: i32,
@@ -223,6 +246,18 @@ unsafe extern "system" fn hooked_webrtc_encode(
     max_out: i32,
     out: *mut u8,
 ) -> i16 {
+    let result = webrtc_encode_body(inst, pcm, count, max_out, out);
+    hwbp::rearm_current_thread();
+    result
+}
+
+unsafe fn webrtc_encode_body(
+    inst: *mut c_void,
+    pcm: *const i16,
+    count: usize,
+    max_out: i32,
+    out: *mut u8,
+) -> i16 {
     let original = ORIGINAL.load(Ordering::Acquire) as *const u8;
     FRAMES.fetch_add(1, Ordering::Relaxed);
     LAST_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
@@ -253,6 +288,10 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// Keep the detour alive for the life of the process.
 static KEEP: Mutex<Vec<Detour>> = Mutex::new(Vec::new());
 
+/// The breakpoint mode's handle. Dropping it would disarm every thread, so it
+/// lives here until the process exits.
+static KEEP_BP: Mutex<Option<hwbp::Breakpoint>> = Mutex::new(None);
+
 /// Number of bytes of the module's code the scan covered, for the log. A scan
 /// that covered 0 bytes is a scan that could not have found anything, and the
 /// two would read the same without this number.
@@ -263,12 +302,15 @@ unsafe fn code_bytes(base: *const u8) -> usize {
         .sum()
 }
 
-/// Find the encoder and install the detour. Returns whether anything installed.
+/// Find the encoder and install the hook. Returns whether anything installed.
+///
+/// `mode` decides where the redirection lives: fourteen bytes in `.text`, or a
+/// debug register on the threads that call it.
 ///
 /// # Safety
 ///
 /// `module` must be the base address of the loaded `discord_voice.node`.
-pub unsafe fn install(module: *mut c_void) -> bool {
+pub unsafe fn install(module: *mut c_void, mode: HookMode) -> bool {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return TARGET.load(Ordering::Acquire) != 0;
     }
@@ -324,31 +366,59 @@ pub unsafe fn install(module: *mut c_void) -> bool {
         *CHAIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(chain);
     }
 
-    let installed = if size > 0 {
-        Detour::install_within(address as *mut u8, replacement, size)
-    } else {
-        Detour::install(address as *mut u8, replacement)
+    let installed = match mode {
+        HookMode::Inline => {
+            let result = if size > 0 {
+                Detour::install_within(address as *mut u8, replacement, size)
+            } else {
+                Detour::install(address as *mut u8, replacement)
+            };
+            result
+                .map(|detour| {
+                    ORIGINAL.store(detour.original() as usize, Ordering::Release);
+                    KEEP.lock().unwrap_or_else(|e| e.into_inner()).push(detour);
+                    log(&format!(
+                        "encoder hooked (inline): {which} at 0x{address:X} (rva 0x{:X}, {} bytes)",
+                        address - base as usize,
+                        size
+                    ));
+                    true
+                })
+                .map_err(|e| describe(&e))
+        }
+        HookMode::Breakpoint => {
+            // No trampoline: the original function is called directly, because
+            // nothing was overwritten.
+            ORIGINAL.store(address, Ordering::Release);
+            hwbp::Breakpoint::install(address as *mut u8, replacement)
+                .map(|breakpoint| {
+                    *KEEP_BP.lock().unwrap_or_else(|e| e.into_inner()) = Some(breakpoint);
+                    log(&format!(
+                        "encoder armed (breakpoint): {which} at 0x{address:X} (rva 0x{:X}, {} bytes); image untouched - {}",
+                        address - base as usize,
+                        size,
+                        hwbp::describe()
+                    ));
+                    true
+                })
+                .map_err(|e| e.to_string())
+        }
     };
 
     match installed {
-        Ok(detour) => {
-            ORIGINAL.store(detour.original() as usize, Ordering::Release);
+        Ok(true) => {
             TARGET.store(address, Ordering::Release);
             FUNCTION_SIZE.store(size, Ordering::Release);
             *WHICH.lock().unwrap_or_else(|e| e.into_inner()) = Some(which);
-            KEEP.lock().unwrap_or_else(|e| e.into_inner()).push(detour);
-            log(&format!(
-                "encoder hooked: {which} at 0x{address:X} (rva 0x{:X}, {} bytes)",
-                address - base as usize,
-                size
-            ));
+            MODE.store(mode as u8, Ordering::Release);
             true
         }
-        Err(e) => {
-            log(&format!(
-                "encoder hook refused at 0x{address:X}: {}",
-                describe(&e)
-            ));
+        Ok(false) => {
+            INSTALLED.store(false, Ordering::Release);
+            false
+        }
+        Err(reason) => {
+            log(&format!("encoder hook refused at 0x{address:X}: {reason}"));
             INSTALLED.store(false, Ordering::Release);
             false
         }
@@ -384,6 +454,15 @@ pub fn status() -> Status {
         processed: PROCESSED.load(Ordering::Relaxed),
         channels: channels(),
         sample_rate: 48_000,
+        mode: mode(),
+    }
+}
+
+/// Which redirection was installed.
+pub fn mode() -> HookMode {
+    match MODE.load(Ordering::Acquire) {
+        1 => HookMode::Breakpoint,
+        _ => HookMode::Inline,
     }
 }
 

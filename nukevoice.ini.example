@@ -32,6 +32,16 @@ hook_opus_encoder = true
 spoof_codec_options = true
 turbo_encoder = true
 
+; How the encoder detour is expressed.
+;   breakpoint - DR0 hardware breakpoint plus a vectored handler. Writes nothing
+;                to the module, so a .text diff against the file on disk finds
+;                zero differing bytes. This is the default.
+;   inline     - a 14-byte absolute jump written over the function. Visible to a
+;                .text diff. Kept as the fallback if a future client build breaks
+;                the breakpoint path.
+; Aliases: patch / jmp = inline, hwbp / dr0 / hardware = breakpoint.
+hook_mode = breakpoint
+
 [voice]
 ; Applied once, the first time an instance is captured.
 disable_agc = true

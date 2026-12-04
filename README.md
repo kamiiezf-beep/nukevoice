@@ -592,48 +592,74 @@ The honest version of "will this be detected": here is every change nukevoice ma
 to a running client, and what a scanner comparing the live image against the file
 on disk will see.
 
+Two encoder modes, selected with `hook_mode` in `[hooks]`:
+
+- `breakpoint` (default) — a `DR0` hardware breakpoint plus a vectored exception
+  handler. **Nothing is written to the image.** A `.text` diff returns zero
+  differing bytes, because there is nothing to differ.
+- `inline` — a 14-byte absolute jump written over the function. Caught by a
+  `.text` diff, by design. Kept because it is the simplest thing that can work
+  and the fallback if a future client build breaks the breakpoint path.
+
 | change | where | visible as |
 |---|---|---|
-| `opus_encode` detour (14-byte absolute jump) | `discord_voice.node!opus_encode` | inline patch - caught by a `.text` diff |
+| `opus_encode` hardware breakpoint (`hook_mode = breakpoint`) | `DR0` on every thread that calls it | **nothing** - the image is byte-identical to the file |
+| `opus_encode` inline jump (`hook_mode = inline`) | `discord_voice.node!opus_encode` | inline patch - caught by a `.text` diff |
 | Node-API export detours | `Discord.exe!napi_*` | nothing - `Discord.exe` is not diffed by the common scanners |
 | Turbo encoder field writes | encoder heap object, `+0xA4` | nothing - data, not code |
 | Cloak DLL (PEB unlink + header wipe) | own module | nothing - no module list entry to walk |
 | Stealth speaking wrapper patch | `discord_voice/index.js` on disk | nothing at runtime - the file on disk is the reference |
 
-So the exposure is **exactly one jump, in one module** — the detour on the encoder.
-Everything else is either data or absence.
+### What the breakpoint mode actually costs
 
-A scanner that does the byte comparison honestly (restore the on-disk `.text` over a
-copy of the memory image, diff) will find that jump and report it by RVA. That is
-correct behavior, and no arrangement of the jump hides it from that comparison:
+It is not free, and the costs are the reason `inline` still exists:
 
-- `jmp rel32` is 5 bytes, too short to hold the 64-bit absolute address a
-  trampoline outside the module needs, so nukevoice uses a 14-byte
-  `FF 25 00000000 <abs64>` and pads the remainder. Those 14 bytes differ from the
-  file, which is all a diff needs.
-- Relocating the jump elsewhere in the image does not help — the whole executable
-  range is compared, not the first function.
-- Writing the patch and then restoring it before a scan requires knowing a scan is
-  happening, which is a race against a process that is not watching for it.
+- A debug exception per encoded frame. Measured here at four interceptions across
+  four separate encoder objects in one call, with the renderer healthy throughout.
+  The exception is a few microseconds against a 20 ms frame.
+- Every thread needs arming, and threads are created after install. A sweeper
+  thread arms new ones: every 500 ms for the first minute, then every 5 s.
+- The replacement must re-arm its own thread before returning. A return path that
+  skips it silently loses the hook on that thread for the life of the process -
+  no error, no crash, just audio that stops being processed. `panic = "abort"`
+  means no unwinding can save it, which is why the wrapper and the body are
+  separate functions.
 
-What nukevoice does not do, and will not claim:
+### What was verified, and how
 
-1. It does not keep a pristine copy and restore on a schedule. A scanner invoked at
-   the wrong moment sees the original bytes and misses a live hook — an accident,
-   not a technique.
-2. It does not use hardware breakpoints (`DR0` + a VEH handler on
-   `EXCEPTION_SINGLE_STEP`), which is the one approach that leaves the image
-   byte-identical. The cost is per-thread debug registers and every new audio thread
-   needing the same treatment, and it is not implemented here.
-3. It does not claim the cloak hides the jump. The cloak hides the *instrument*, not
-   the *mark*.
+The claim is a number, not a sentence. On a live renderer:
+
+```
+section .text: rva 0x1000 size 0xDE72D9 raw 0x400
+file   : 55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 18 ...
+memory : 55 41 57 41 56 41 55 41 54 56 57 53 48 83 EC 18 ...
+diff   : 0 byte(s) different in the first 64 bytes
+inline detour would have changed 14 of the first 14 bytes
+```
+
+That is `tools/verify-text-image.ps1` against a real process, while the hook was
+live and had already intercepted. The same read under `hook_mode = inline` differs
+in all 14 of the first 14 bytes.
+
+### What nukevoice does not do, and will not claim
+
+1. It does not keep a pristine copy and restore it on a schedule. A scanner
+   invoked at the wrong moment sees the original bytes and misses a live hook -
+   an accident, not a technique.
+2. It does not hide the breakpoint from a scanner that reads `DR0`..`DR7` for
+   every thread. Nothing in user mode can. It removes the *image* difference, not
+   every possible observation.
+3. It does not claim the cloak hides anything but the module. The cloak hides the
+   *instrument*; the breakpoint mode removes the *mark*. The JS patch is still on
+   disk and is still a file-integrity finding if anyone compares it.
 
 The relevant scanner to read is
 [`LOOF-sys/Discord-Hooks-Detector`](https://github.com/LOOF-sys/Discord-Hooks-Detector),
 and it has its own review in
-[`loof-detector-review`](https://github.com/kamiiezf-beep/loof-detector-review) —
+[`loof-detector-review`](https://github.com/kamiiezf-beep/loof-detector-review) -
 the allowlist check is inverted, the `LoadLibrary` prologue check compares a signed
 `char`, and the `.text` diff is the one check that works exactly as advertised.
+That last one is why the default changed.
 
 ## Build
 

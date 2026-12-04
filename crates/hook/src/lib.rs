@@ -28,6 +28,7 @@ pub mod blob;
 pub mod detour;
 pub mod discord;
 pub mod dsp;
+pub mod hwbp;
 pub mod napi;
 pub mod opus;
 pub mod panel;

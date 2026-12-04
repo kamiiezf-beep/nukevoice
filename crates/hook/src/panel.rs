@@ -1043,7 +1043,14 @@ fn status_tab(canvas: &Canvas, area: Rect) {
             if encoder.target == 0 {
                 "not found on this build".to_string()
             } else {
-                format!("{} @ rva 0x{:X}", encoder.which, encoder.target - snapshot.module_base)
+                // The mode belongs on this row: it is the one line that tells a
+                // user whether `.text` was written or a debug register was armed.
+                format!(
+                    "{} via {} @ rva 0x{:X}",
+                    encoder.which,
+                    encoder.mode.as_str(),
+                    encoder.target - snapshot.module_base
+                )
             },
             encoder.target != 0,
         ),

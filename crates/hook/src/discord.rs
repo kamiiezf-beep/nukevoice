@@ -573,7 +573,7 @@ pub fn install(config: &Config) {
         // make the log useful when the encoder scan fails on a new build: the
         // file still says which symbols resolved and which did not.
         if config.actions.install_encoder_hook {
-            crate::opus::install(module);
+            crate::opus::install(module, config.actions.hook_mode);
         } else {
             log("encoder hook skipped by config");
         }
@@ -751,10 +751,15 @@ pub fn report() -> String {
     let instance = STATE.instance.load(Ordering::Acquire);
     let blob = STATE.raw_tap_blob.to_bytes();
     format!(
-        "nukevoice-hook: instance={instance:p} agc_off={} raw_tap_blob={} bytes installed={}",
+        "nukevoice-hook: instance={instance:p} agc_off={} raw_tap_blob={} bytes installed={} encoder={}",
         STATE.agc_disabled.load(Ordering::Acquire),
         blob.len(),
         STATE.installed.load(Ordering::Acquire),
+        if crate::opus::installed() {
+            crate::opus::mode().as_str()
+        } else {
+            "none"
+        },
     )
 }
 #[cfg(test)]

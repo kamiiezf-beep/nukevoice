@@ -23,6 +23,48 @@
 
 use nukevoice_core::ini::Ini;
 
+/// How the encoder detour is expressed in the target process.
+///
+/// Both modes hand the replacement the same arguments on the same stack; they
+/// differ in where the redirection lives. `Inline` writes fourteen bytes of jump
+/// into the function. `Breakpoint` writes nothing and redirects the thread's
+/// `RIP` from a hardware-breakpoint exception instead, so the image stays
+/// byte-identical to the file on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookMode {
+    /// Fourteen-byte absolute jump in `.text`. Visible to a byte diff.
+    ///
+    /// Kept because it is the simplest thing that can work: no exception
+    /// handler, no thread sweep, no re-arm. If the breakpoint path ever fails
+    /// on a future client build, this is the fallback that still ships.
+    Inline,
+    /// `DR0` on the encoder, redirect via `EXCEPTION_SINGLE_STEP`. The image
+    /// stays byte-identical to the file on disk.
+    ///
+    /// Proven live: 4 interceptions across separate encoder objects, renderer
+    /// healthy, and a 64-byte read of the encoder's `.text` matching the disk
+    /// byte for byte. This is the default because a `.text` diff is the one
+    /// check that catches the other mode outright.
+    Breakpoint,
+}
+
+impl HookMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Breakpoint => "breakpoint",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "inline" | "patch" | "jmp" => Some(Self::Inline),
+            "breakpoint" | "hwbp" | "dr0" | "hardware" => Some(Self::Breakpoint),
+            _ => None,
+        }
+    }
+}
+
 /// What the hook will attempt once it has an instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Actions {
@@ -49,6 +91,8 @@ pub struct Actions {
     /// Swallow the renderer's speaking callback so no SPEAKING opcode is sent
     /// while audio keeps flowing.
     pub stealth_speaking: bool,
+    /// How the encoder hook is expressed: an inline jump or a debug register.
+    pub hook_mode: HookMode,
 }
 
 impl Default for Actions {
@@ -65,6 +109,7 @@ impl Default for Actions {
             install_codec_spoof: true,
             turbo_encoder: true,
             stealth_speaking: true,
+            hook_mode: HookMode::Breakpoint,
         }
     }
 }
@@ -74,7 +119,7 @@ impl Actions {
     /// the rails that were installed because of it.
     pub fn describe(&self) -> String {
         format!(
-            "rails[rate_cap={} mic_volume={} raw_tap={}] actions[agc_off={} ns_off={} bypass={} cap={} encoder={} codec={} turbo={} stealth={}]",
+            "rails[rate_cap={} mic_volume={} raw_tap={}] actions[agc_off={} ns_off={} bypass={} cap={} encoder={} codec={} turbo={} stealth={} mode={}]",
             self.install_rate_cap_rail,
             self.install_mic_volume_rail,
             self.install_raw_tap_rail,
@@ -88,7 +133,8 @@ impl Actions {
             self.install_encoder_hook,
             self.install_codec_spoof,
             self.turbo_encoder,
-            self.stealth_speaking
+            self.stealth_speaking,
+            self.hook_mode.as_str()
         )
     }
 }
@@ -117,6 +163,7 @@ const HOOKS_KEYS: &[&str] = &[
     "set_sample_rate_cap",
     "start_recording_raw_samples",
     "hook_opus_encoder",
+    "hook_mode",
     "spoof_codec_options",
     "turbo_encoder",
 ];
@@ -176,6 +223,17 @@ pub fn from_ini(ini: &Ini, defaults: Actions) -> Result<Loaded, String> {
     }
     if let Some(value) = ini.get_bool(SECTION_HOOKS, "turbo_encoder")? {
         actions.turbo_encoder = value;
+    }
+    if let Some(value) = ini.get(SECTION_HOOKS, "hook_mode") {
+        match HookMode::parse(value) {
+            Some(mode) => actions.hook_mode = mode,
+            None => {
+                return Err(format!(
+                    "[{SECTION_HOOKS}] hook_mode = {value} is not a mode; \
+                     use inline (a jump in .text) or breakpoint (DR0, image untouched)"
+                ))
+            }
+        }
     }
 
     // Both capture rails off means the instance can never be found, so the
@@ -307,6 +365,7 @@ pub fn save(actions: &Actions, show_panel: bool) -> std::io::Result<()> {
         "hook_opus_encoder = {}\n",
         bool_word(actions.install_encoder_hook)
     ));
+    text.push_str(&format!("hook_mode = {}\n", actions.hook_mode.as_str()));
     text.push_str(&format!(
         "spoof_codec_options = {}\n",
         bool_word(actions.install_codec_spoof)
@@ -498,5 +557,34 @@ mod tests {
         }
         .describe();
         assert!(text.contains("cap=discord's own"), "{text}");
+    }
+
+    #[test]
+    fn the_hook_mode_defaults_to_the_invisible_one() {
+        // Inline still works and is still selectable; breakpoint is the default
+        // because it leaves `.text` byte-identical to the file on disk.
+        assert_eq!(Actions::default().hook_mode, HookMode::Breakpoint);
+        let text = Actions::default().describe();
+        assert!(text.contains("mode=breakpoint"), "{text}");
+    }
+
+    #[test]
+    fn the_hook_mode_is_read_and_spelled() {
+        let loaded = parse("[hooks]\nhook_mode = breakpoint\n").unwrap();
+        assert_eq!(loaded.actions.hook_mode, HookMode::Breakpoint);
+        // Aliases, because this key is typed by hand at 2 AM.
+        for alias in ["hwbp", "DR0", "Hardware"] {
+            let loaded = parse(&format!("[hooks]\nhook_mode = {alias}\n")).unwrap();
+            assert_eq!(loaded.actions.hook_mode, HookMode::Breakpoint, "{alias}");
+        }
+        let loaded = parse("[hooks]\nhook_mode = inline\n").unwrap();
+        assert_eq!(loaded.actions.hook_mode, HookMode::Inline);
+    }
+
+    #[test]
+    fn an_unknown_hook_mode_is_refused_by_name() {
+        let err = parse("[hooks]\nhook_mode = stealthy\n").unwrap_err();
+        assert!(err.contains("hook_mode"), "{err}");
+        assert!(err.contains("breakpoint"), "{err} names the valid mode");
     }
 }
