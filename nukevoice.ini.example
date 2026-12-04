@@ -26,20 +26,30 @@ set_sample_rate_cap = true
 ; not change behaviour on its own.
 start_recording_raw_samples = true
 
+; The effect chain in front of Opus, the Node-API codec spoof, and the encoder's
+; own bitrate lift. All three default on.
+hook_opus_encoder = true
+spoof_codec_options = true
+turbo_encoder = true
+
 [voice]
 ; Applied once, the first time an instance is captured.
 disable_agc = true
 disable_noise_suppression = true
 bypass_system_processing = true
 
+; Withhold the renderer's speaking callbacks so no SPEAKING opcode leaves the
+; client while audio keeps flowing. Patch the voice wrapper once with
+; `nukevoice-inject --patch-voice` before launching Discord.
+stealth_speaking = true
+
 ; 8000 .. 48000, or 0 to leave Discord's own cap alone.
 sample_rate_cap = 48000
 
 [panel]
-; The control panel window. It opens the moment the DLL is injected and shows
-; the module base, the captured instance, which rails installed, the blob size,
-; the rate cap Discord asked for, and the mic volume Discord last set. Four
-; buttons: re-apply the settings above, copy the report, open the log, close.
+; The control panel window. It opens the moment the DLL is injected and has four
+; tabs - Status, Effects, Voice, About. Ctrl+Shift+N summons it again after it was
+; closed or covered, with Ctrl+Alt+N as the fallback.
 ;
 ; Closing the window does not remove the hook. Set this to false to inject with
 ; no window at all.

@@ -22,3 +22,9 @@ path = "src/bin/doctor.rs"
 iced-x86 = { version = "1.22", default-features = false, features = ["decoder", "encoder", "block_encoder", "std"] }
 nukevoice-core = { path = "../core" }
 nukevoice-scan = { path = "../scan" }
+
+# The disassembler example is a development tool; the formatter is the only part
+# of iced-x86 the shipped DLL does not need, so it is requested here where it
+# cannot inflate the cdylib.
+[dev-dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["decoder", "encoder", "block_encoder", "nasm", "std"] }

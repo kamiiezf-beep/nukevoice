@@ -1,0 +1,11 @@
+[package]
+name = "nukevoice-cloak"
+description = "Unlinks the nukevoice DLLs from the loader's module list, without installing a single detour."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nukevoice_cloak"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]

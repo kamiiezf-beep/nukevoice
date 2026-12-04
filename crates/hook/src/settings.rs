@@ -40,6 +40,15 @@ pub struct Actions {
     pub bypass_system_processing: bool,
     /// Cap to request, or `None` to leave Discord's own cap alone.
     pub sample_rate_cap: Option<u32>,
+    /// Find the Opus encoder and put the effect chain in front of it.
+    pub install_encoder_hook: bool,
+    /// Intercept the Node-API property reads that carry codec settings.
+    pub install_codec_spoof: bool,
+    /// Lift the encoder's own bitrate ceiling once it exists.
+    pub turbo_encoder: bool,
+    /// Swallow the renderer's speaking callback so no SPEAKING opcode is sent
+    /// while audio keeps flowing.
+    pub stealth_speaking: bool,
 }
 
 impl Default for Actions {
@@ -52,6 +61,10 @@ impl Default for Actions {
             disable_noise_suppression: true,
             bypass_system_processing: true,
             sample_rate_cap: Some(48_000),
+            install_encoder_hook: true,
+            install_codec_spoof: true,
+            turbo_encoder: true,
+            stealth_speaking: true,
         }
     }
 }
@@ -61,7 +74,7 @@ impl Actions {
     /// the rails that were installed because of it.
     pub fn describe(&self) -> String {
         format!(
-            "rails[rate_cap={} mic_volume={} raw_tap={}] actions[agc_off={} ns_off={} bypass={} cap={}]",
+            "rails[rate_cap={} mic_volume={} raw_tap={}] actions[agc_off={} ns_off={} bypass={} cap={} encoder={} codec={} turbo={} stealth={}]",
             self.install_rate_cap_rail,
             self.install_mic_volume_rail,
             self.install_raw_tap_rail,
@@ -71,7 +84,11 @@ impl Actions {
             match self.sample_rate_cap {
                 Some(cap) => cap.to_string(),
                 None => "discord's own".to_string(),
-            }
+            },
+            self.install_encoder_hook,
+            self.install_codec_spoof,
+            self.turbo_encoder,
+            self.stealth_speaking
         )
     }
 }
@@ -99,6 +116,9 @@ const HOOKS_KEYS: &[&str] = &[
     "set_mic_volume",
     "set_sample_rate_cap",
     "start_recording_raw_samples",
+    "hook_opus_encoder",
+    "spoof_codec_options",
+    "turbo_encoder",
 ];
 const PANEL_KEYS: &[&str] = &["show_panel"];
 const VOICE_KEYS: &[&str] = &[
@@ -106,6 +126,7 @@ const VOICE_KEYS: &[&str] = &[
     "disable_noise_suppression",
     "bypass_system_processing",
     "sample_rate_cap",
+    "stealth_speaking",
 ];
 
 /// The smallest cap that still carries a voice band, and the largest Discord will
@@ -147,6 +168,15 @@ pub fn from_ini(ini: &Ini, defaults: Actions) -> Result<Loaded, String> {
     if let Some(value) = ini.get_bool(SECTION_HOOKS, "start_recording_raw_samples")? {
         actions.install_raw_tap_rail = value;
     }
+    if let Some(value) = ini.get_bool(SECTION_HOOKS, "hook_opus_encoder")? {
+        actions.install_encoder_hook = value;
+    }
+    if let Some(value) = ini.get_bool(SECTION_HOOKS, "spoof_codec_options")? {
+        actions.install_codec_spoof = value;
+    }
+    if let Some(value) = ini.get_bool(SECTION_HOOKS, "turbo_encoder")? {
+        actions.turbo_encoder = value;
+    }
 
     // Both capture rails off means the instance can never be found, so the
     // actions below could never run either. That is a configuration that asks
@@ -168,6 +198,9 @@ pub fn from_ini(ini: &Ini, defaults: Actions) -> Result<Loaded, String> {
     }
     if let Some(value) = ini.get_bool(SECTION_VOICE, "bypass_system_processing")? {
         actions.bypass_system_processing = value;
+    }
+    if let Some(value) = ini.get_bool(SECTION_VOICE, "stealth_speaking")? {
+        actions.stealth_speaking = value;
     }
 
     if let Some(cap) = ini.get_u32(SECTION_VOICE, "sample_rate_cap")? {
@@ -226,6 +259,95 @@ pub fn config_path() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("nukevoice").join("nukevoice.ini")
+}
+
+/// Write `actions` back to [`config_path`], so the panel's changes survive a
+/// restart.
+///
+/// The file is fully rendered rather than patched, because a patched file keeps
+/// whatever the user had before — including keys this build no longer reads —
+/// and then the log says "unknown key" forever. `show_panel` is passed in rather
+/// than read from `Loaded`, because the panel is the only caller and it already
+/// knows whether it wants to come up on next launch.
+///
+/// The write is a temp file plus a rename: a crash halfway through leaving a
+/// truncated ini would make the next launch read defaults, which is a silent
+/// reset of every setting the user chose.
+pub fn save(actions: &Actions, show_panel: bool) -> std::io::Result<()> {
+    let path = config_path();
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let bool_word = |value: bool| if value { "true" } else { "false" };
+    let cap = match actions.sample_rate_cap {
+        Some(cap) => cap.to_string(),
+        None => "0".to_string(),
+    };
+    let mut text = String::with_capacity(512);
+    text.push_str("; nukevoice - written by the panel when it closed.\n");
+    text.push_str("; every key here is documented in README.md.\n\n");
+    text.push_str(&format!("[{}]\n", SECTION_HOOKS));
+    text.push_str(&format!(
+        "module_wait_ms = {}\n",
+        actions_doc_wait_ms()
+    ));
+    text.push_str(&format!(
+        "set_sample_rate_cap = {}\n",
+        bool_word(actions.install_rate_cap_rail)
+    ));
+    text.push_str(&format!(
+        "set_mic_volume = {}\n",
+        bool_word(actions.install_mic_volume_rail)
+    ));
+    text.push_str(&format!(
+        "start_recording_raw_samples = {}\n",
+        bool_word(actions.install_raw_tap_rail)
+    ));
+    text.push_str(&format!(
+        "hook_opus_encoder = {}\n",
+        bool_word(actions.install_encoder_hook)
+    ));
+    text.push_str(&format!(
+        "spoof_codec_options = {}\n",
+        bool_word(actions.install_codec_spoof)
+    ));
+    text.push_str(&format!(
+        "turbo_encoder = {}\n\n",
+        bool_word(actions.turbo_encoder)
+    ));
+    text.push_str(&format!("[{}]\n", SECTION_VOICE));
+    text.push_str(&format!(
+        "sample_rate_cap = {cap}\n",
+    ));
+    text.push_str(&format!(
+        "disable_agc = {}\n",
+        bool_word(actions.disable_agc)
+    ));
+    text.push_str(&format!(
+        "disable_noise_suppression = {}\n",
+        bool_word(actions.disable_noise_suppression)
+    ));
+    text.push_str(&format!(
+        "bypass_system_processing = {}\n",
+        bool_word(actions.bypass_system_processing)
+    ));
+    text.push_str(&format!(
+        "stealth_speaking = {}\n\n",
+        bool_word(actions.stealth_speaking)
+    ));
+    text.push_str(&format!("[{}]\n", SECTION_PANEL));
+    text.push_str(&format!("show_panel = {}\n", bool_word(show_panel)));
+
+    let temporary = path.with_extension("ini.tmp");
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, &path)
+}
+
+/// The wait the panel writes back. It is not an `Actions` field because it is
+/// not an action, and threading it through `save` as a second parameter would
+/// make the one call site look like it had a choice it does not have.
+fn actions_doc_wait_ms() -> u64 {
+    30 * 60 * 1_000
 }
 
 /// Load the file at [`config_path`]. A missing file is not an error — it is the

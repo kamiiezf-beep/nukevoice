@@ -1,0 +1,10 @@
+# The source is line-feed only. Windows checkouts get whatever Git prefers;
+# the stored bytes stay LF so a diff is a diff and not an EOL convention.
+* text=auto eol=lf
+
+# Build output and recordings never belong in a diff.
+*.dll binary
+*.exe binary
+*.zip binary
+*.wav binary
+*.png binary

@@ -278,13 +278,27 @@ Nothing allocates on the paint path.
 | mic volume | the last value Discord pushed through `SetMicVolume` |
 | uptime | since `DllMain`, so the first frame proves the timer is running |
 
-`Re-apply settings` runs the config again against the captured instance — the hook
-applies it once, on first capture, so an ini edit otherwise needs a restart.
+`Apply to Discord` runs the Voice tab's settings against the captured instance —
+the hook applies them once, on first capture, so an ini edit otherwise needs a
+restart.
 `Copy report` puts the same line the log ends with on the clipboard. `Open log`
 opens `%LOCALAPPDATA%\nukevoice\nukevoice.log`. `Close` closes the window; the
 detours stay installed, and the exported `nukevoice_panel` raises it again.
 
 `[panel] show_panel = false` injects with no window.
+
+The panel has four tabs: **Status** (what installed and what it is doing),
+**Effects** (the DSP chain and the one-click presets), **Voice** (channel mode,
+sample-rate cap, codec options, turbo, stealth) and **About** (the short version
+of this file). The tab strip is clickable; the active tab is remembered for the
+life of the window.
+
+`Ctrl+Shift+N` summons the panel from anywhere, with `Ctrl+Alt+N` as the fallback
+when the first combination belongs to another overlay. The key is registered on a
+dedicated thread with a null window, so it does not need the panel to exist and
+works after the window was closed. A renderer process is never allowed to call
+`SetForegroundWindow` for itself, so the panel is raised with a topmost round trip
+instead: visible, but not pinned above everything.
 
 ## The hook
 
@@ -533,14 +547,44 @@ another client.
 Exit code 0 is ready, 1 is a symbol it cannot use, 2 is nothing found. It reads a
 file, opens no process, and writes nothing.
 
-## Cloak voice
+## Stealth speaking
 
-Hiding the green speaking ring has nothing to do with the audio chain. It is the
-JavaScript half, shipped separately as
-[`stealth-speaking`](https://github.com/kamiiezf-beep/stealth-speaking) — a Vencord /
-BetterDiscord port that stops the local client from reporting `SPEAKING` for your
-own user. Install it alongside whichever of these you use. It does not care where
-the audio comes from.
+Discord sends a `SPEAKING` opcode when the voice engine tells the renderer that
+the local user started talking, and the green ring is the server echoing it back.
+The source of that transition is the addon's `setOnSpeakingCallback`.
+
+The addon registers its `VoiceConnection` class inside `napi_register_module_v1`,
+which runs when the renderer first requires `discord_voice.node` — before any
+injector can attach. By then V8 has copied the method pointers into its function
+templates, so detouring the registration afterwards is a hook on a call that has
+already happened. nukevoice therefore does two things:
+
+- `nukevoice-inject --patch-voice` rewrites the voice engine's JavaScript wrapper
+  once, before Discord starts. It is idempotent, keeps
+  `index.js.nukevoice-orig`, and gates both speaking bindings on a marker file.
+- The DLL mirrors the panel's `Stealth speak` switch into
+  `%LOCALAPPDATA%\nukevoice\stealth.off`: absent means stealth, present means the
+  callback goes through untouched. The wrapper reads it on every call, so the
+  switch takes effect on the next voice connection.
+
+The first withheld registration writes one line to
+`%LOCALAPPDATA%\nukevoice\stealth.log` as evidence. Audio is untouched: the
+encoder keeps producing frames at the same rate, the packets keep flowing, and
+only the self-report is missing.
+
+The DLL still detours `napi_define_class` and `napi_define_properties` for the
+case where it is loaded before the voice module, and it still tries to replace
+the two method bodies by following the addon's descriptor data. Both are logged;
+on the current Stable build the class is already registered and the wrapper patch
+is the path that bites.
+
+## The userscript port
+
+Hiding the green speaking ring now lives in this project — see
+[Stealth speaking](#stealth-speaking). The separate
+[`stealth-speaking`](https://github.com/kamiiezf-beep/stealth-speaking) build is the
+Vencord / BetterDiscord port for clients where a native hook is not an option. It
+does not care where the audio comes from.
 
 ## Build
 

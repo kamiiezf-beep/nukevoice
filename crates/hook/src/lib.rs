@@ -27,8 +27,13 @@
 pub mod blob;
 pub mod detour;
 pub mod discord;
+pub mod dsp;
+pub mod napi;
+pub mod opus;
 pub mod panel;
+pub mod pattern;
 pub mod settings;
+pub mod turbo;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,7 +108,13 @@ pub fn log(message: &str) {
         .open(&path)
     {
         let pid = unsafe { GetCurrentProcessId() };
-        let _ = writeln!(file, "[{pid}] {message}");
+        // One `write_all`, not `writeln!`: a formatted write can issue several
+        // writes, and with the hook and the cloak both appending to this file, a
+        // split line interleaves with the other process' line and the log reads
+        // as corrupted. A single write of a small buffer is what `FILE_APPEND_DATA`
+        // gives atomicity for.
+        let line = format!("[{pid}] {message}\n");
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -142,6 +153,20 @@ pub extern "system" fn nukevoice_start() -> i32 {
 
 /// The waiting half: read the ini, then poll for the voice module and install.
 fn init() {
+    // A panic inside a window procedure cannot unwind through `user32`, so the
+    // process aborts instead of the thread dying - which reads as "Discord
+    // crashed" with nothing in the log. The hook takes the panic hook for
+    // itself: message and location first, then the default behaviour, so a bug
+    // in the panel is a line in this file rather than a mystery.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        log(&format!("PANIC at {location}: {info}"));
+        previous(info);
+    }));
     let (config, notes, problem) = Config::load();
     for note in notes {
         log(&note);
@@ -157,6 +182,19 @@ fn init() {
         panel::show();
     } else {
         log("panel skipped by config: show_panel = false");
+    }
+    // The summon key is independent of the panel: it exists so a closed panel can
+    // be brought back, and so a panel hidden behind Discord is one keystroke away.
+    panel::summon();
+    // Node-API goes in before the module watch, not after it. `discord_voice.node`
+    // registers its `VoiceConnection` class inside `napi_register_module_v1`, the
+    // instant the renderer requires the addon - which is before the file is even
+    // visible as a loaded module. Detouring `napi_define_class` after that point
+    // would be a hook that never sees the call it exists for.
+    if config.actions.install_codec_spoof || config.actions.stealth_speaking {
+        unsafe {
+            crate::napi::install();
+        }
     }
     discord::install(&config);
     log(&discord::report());

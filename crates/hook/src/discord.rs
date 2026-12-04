@@ -74,10 +74,14 @@ pub struct State {
     module_size: AtomicUsize,
     installed: AtomicBool,
     ticks_at_install: AtomicU32,
-    /// The last cap Discord passed to `SetVoiceSampleRateCap`, or zero. Shown in
+    /// The last non-zero cap Discord passed to `SetVoiceSampleRateCap`. Shown in
     /// the panel because it is the one number that proves the client's own idea
-    /// of the ceiling, rather than this project's.
+    /// of the ceiling, rather than this project's. Zero means "cleared", which
+    /// Discord does immediately after it sets a real cap, so the calls counter
+    /// keeps the two apart.
     rate_cap_seen: AtomicU32,
+    /// How many times `SetVoiceSampleRateCap` has been called at all.
+    rate_cap_calls: AtomicU32,
 }
 
 /// A 64-byte copy of an MSVC `std::function`, plus how many bytes were read.
@@ -154,6 +158,7 @@ pub static STATE: State = State {
     installed: AtomicBool::new(false),
     ticks_at_install: AtomicU32::new(0),
     rate_cap_seen: AtomicU32::new(0),
+    rate_cap_calls: AtomicU32::new(0),
 };
 
 /// The resolved addresses, held so the setters can be called later.
@@ -173,8 +178,19 @@ static ACTIONS: std::sync::Mutex<Option<Actions>> = std::sync::Mutex::new(None);
 // Rail 1: sets the sample-rate cap, captures the instance on the way through.
 unsafe extern "system" fn hook_sample_rate_cap(this: *mut c_void, cap: u32) {
     capture(this, "SetVoiceSampleRateCap");
-    if STATE.rate_cap_seen.swap(cap, Ordering::AcqRel) != cap {
+    STATE.rate_cap_calls.fetch_add(1, Ordering::Relaxed);
+    // Discord calls this twice: once with the real cap and once with zero to
+    // hand the ceiling back. Remembering the zero would make the panel claim the
+    // function was never called, so the counter carries that fact instead.
+    if cap != 0
+        && STATE
+            .rate_cap_seen
+            .swap(cap, Ordering::AcqRel)
+            != cap
+    {
         log(&format!("discord set the sample-rate cap to {cap} Hz"));
+    } else if cap == 0 {
+        log("discord cleared the sample-rate cap");
     }
     let next = ORIGINAL_SAMPLE_RATE_CAP.load(Ordering::Acquire);
     if !next.is_null() {
@@ -327,6 +343,105 @@ unsafe fn typed<F: Copy>(address: *const u8) -> Option<F> {
     Some(std::mem::transmute_copy(&address))
 }
 
+/// The actions this process actually installed from.
+///
+/// `install` runs before the panel thread exists, so the panel cannot read the
+/// config file again and get the same answer — somebody may have edited it in
+/// between. This is the copy that was used.
+pub fn last_actions() -> Actions {
+    (*ACTIONS.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or_default()
+}
+
+/// Record a change to one action so a later `reapply` uses it.
+pub fn remember(update: impl FnOnce(&mut Actions)) {
+    let mut guard = ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut actions = guard.unwrap_or_default();
+    update(&mut actions);
+    *guard = Some(actions);
+}
+
+/// Ask Discord for a new sample-rate cap.
+///
+/// This is the one setter that does something even without an instance: the
+/// symbol call needs `this`, but the intent is remembered in `ACTIONS` so the
+/// next `apply_settings` — triggered by the next voice join — uses it.
+pub fn set_sample_rate_cap(cap: u32) {
+    remember(|actions| actions.sample_rate_cap = Some(cap));
+    let api = API.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(setter) = api.as_ref().and_then(|api| api.sample_rate_cap) else {
+        log(&format!("panel: sample-rate cap {cap} Hz remembered, symbol did not resolve"));
+        return;
+    };
+    let instance = STATE.instance.load(Ordering::Acquire);
+    if instance.is_null() {
+        log(&format!("panel: sample-rate cap {cap} Hz remembered, no instance yet"));
+        return;
+    }
+    unsafe { setter(instance, cap) };
+    // The rail does not see this call: the panel goes straight to the export,
+    // not through the detoured entry point.
+    STATE.rate_cap_calls.fetch_add(1, Ordering::Relaxed);
+    if cap != 0 {
+        STATE.rate_cap_seen.store(cap, Ordering::Release);
+    }
+    log(&format!("panel: sample-rate cap set to {cap} Hz"));
+}
+
+/// Turn automatic gain control on or off through the resolved symbol.
+pub fn set_agc(on: bool) {
+    remember(|actions| actions.disable_agc = !on);
+    let api = API.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = api.as_ref().and_then(|api| api.agc) else {
+        log("panel: AGC remembered, symbol did not resolve");
+        return;
+    };
+    let instance = STATE.instance.load(Ordering::Acquire);
+    if instance.is_null() {
+        log("panel: AGC remembered, no instance yet");
+        return;
+    }
+    unsafe { set(instance, on) };
+    STATE.agc_disabled.store(!on, Ordering::Release);
+    log(&format!("panel: automatic gain control {}", if on { "on" } else { "off" }));
+}
+
+/// Turn noise suppression on or off.
+pub fn set_noise_suppression(on: bool) {
+    remember(|actions| actions.disable_noise_suppression = !on);
+    let api = API.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = api.as_ref().and_then(|api| api.noise_suppression) else {
+        log("panel: noise suppression remembered, symbol did not resolve");
+        return;
+    };
+    let instance = STATE.instance.load(Ordering::Acquire);
+    if instance.is_null() {
+        log("panel: noise suppression remembered, no instance yet");
+        return;
+    }
+    unsafe { set(instance, on) };
+    log(&format!(
+        "panel: noise suppression {}",
+        if on { "on" } else { "off" }
+    ));
+}
+
+/// Bypass (or restore) the system's own input processing.
+pub fn set_bypass(on: bool) {
+    remember(|actions| actions.bypass_system_processing = on);
+    let api = API.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = api.as_ref().and_then(|api| api.bypass_system) else {
+        log("panel: bypass remembered, symbol did not resolve");
+        return;
+    };
+    let instance = STATE.instance.load(Ordering::Acquire);
+    if instance.is_null() {
+        log("panel: bypass remembered, no instance yet");
+        return;
+    }
+    unsafe { set(instance, on) };
+    log(&format!("panel: system input processing bypass {}", if on { "on" } else { "off" }));
+}
+
 /// `SizeOfImage` out of a module's in-memory PE header.
 ///
 /// The blob report needs a range to test pointers against, and the range has to
@@ -454,6 +569,41 @@ pub fn install(config: &Config) {
             log("rail skipped by config: StartRecordingRawSamples");
         }
 
+        // The effect chain goes in after the rails, because the rails are what
+        // make the log useful when the encoder scan fails on a new build: the
+        // file still says which symbols resolved and which did not.
+        if config.actions.install_encoder_hook {
+            crate::opus::install(module);
+        } else {
+            log("encoder hook skipped by config");
+        }
+
+        // Codec spoofing is separate from the effects: it changes what the
+        // renderer tells the addon before an encoder exists at all, and it has
+        // to be in place before the first voice connection, not after.
+        if config.actions.install_codec_spoof {
+            crate::napi::install();
+        } else {
+            log("codec spoof skipped by config");
+        }
+
+        // The class is normally registered before this process was injected, so
+        // the descriptor path above may never fire. Patching the two method
+        // bodies is what actually bites, and it works on an already-registered
+        // class because V8 called into the body through the pointer it copied.
+        if config.actions.stealth_speaking {
+            let base = STATE.module_base.load(Ordering::Acquire);
+            let size = STATE.module_size.load(Ordering::Acquire);
+            crate::napi::install_speaking_hooks(base, size);
+        } else {
+            log("stealth speaking skipped by config");
+        }
+
+        // The bitrate lift works on the encoder object the encode hook already
+        // receives, so it costs nothing to arm here and only takes effect on the
+        // first encoded frame.
+        crate::turbo::set_enabled(config.actions.turbo_encoder);
+
         STATE
             .ticks_at_install
             .store((GetTickCount64() & 0xFFFF_FFFF) as u32, Ordering::Release);
@@ -499,6 +649,10 @@ pub struct Snapshot {
     pub rails: usize,
     pub blob_len: usize,
     pub rate_cap_seen: u32,
+    /// How many times Discord called `SetVoiceSampleRateCap`. Zero means the
+    /// client has not started its voice engine yet, which is different from a
+    /// cap that was set and then cleared.
+    pub rate_cap_calls: u32,
     pub last_volume: Option<f32>,
     pub installed: bool,
     pub uptime_ms: u64,
@@ -556,6 +710,7 @@ pub fn snapshot() -> Snapshot {
         rails,
         blob_len: STATE.raw_tap_blob.to_bytes().len(),
         rate_cap_seen: STATE.rate_cap_seen.load(Ordering::Acquire),
+        rate_cap_calls: STATE.rate_cap_calls.load(Ordering::Acquire),
         // `u32::MAX` is the sentinel for "never called"; every float that is not
         // a NaN has a different bit pattern, so this cannot collide with a real
         // volume of 1.0 or 0.0.
