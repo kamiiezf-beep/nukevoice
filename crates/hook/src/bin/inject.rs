@@ -87,11 +87,14 @@ fn main() {
     let mut target_pid: Option<u32> = None;
     let mut target_name: Option<String> = None;
     let mut dll: Option<String> = None;
+    let mut watch: u64 = 15;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--pid" => target_pid = args.next().and_then(|v| v.parse().ok()),
             "--name" => target_name = args.next(),
+            "--wait" => watch = args.next().and_then(|v| v.parse().ok()).unwrap_or(15),
+            "--no-wait" => watch = 0,
             "--help" | "-h" => {
                 usage();
                 std::process::exit(0);
@@ -140,11 +143,60 @@ fn main() {
             std::process::exit(1);
         }
     }
+
+    // The report the DLL printed is written inside the target process, so the
+    // only way to see it from here is the log file it writes to, which is on
+    // this machine either way. Printing what the hook said after the inject is
+    // the difference between "the call returned" and "the hook came up".
+    if watch > 0 {
+        watch_log(watch);
+    }
+}
+
+/// Where the hook writes, mirrored from `nukevoice_hook::log_path` because a
+/// binary crate cannot import the cdylib's internals.
+fn log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("nukevoice").join("nukevoice.log")
+}
+
+/// Follow the log for up to `seconds`, printing whatever appears, and stop early
+/// once the hook has written its report line.
+///
+/// This is a convenience, not a proof: it reads a file. What it does prove is
+/// that the injected code reached the point where it logs, which is exactly the
+/// question a user has after a silent inject.
+fn watch_log(seconds: u64) {
+    let path = log_path();
+    println!("\nwatching {} for up to {seconds}s", path.display());
+    let mut offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if bytes.len() as u64 > offset {
+                let fresh = String::from_utf8_lossy(&bytes[offset as usize..]).to_string();
+                offset = bytes.len() as u64;
+                for line in fresh.lines() {
+                    println!("  {line}");
+                    if line.contains("nukevoice-hook:") {
+                        return;
+                    }
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            println!("  (no report line yet - the voice module may not be loaded; join a call and run with --wait 120)");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 fn usage() {
     eprintln!(
-        "usage:\n  nukevoice-inject --name Discord.exe <path to nukevoice_hook.dll>\n  nukevoice-inject --pid <pid> <path to nukevoice_hook.dll>"
+        "usage:\n  nukevoice-inject --name Discord.exe <path to nukevoice_hook.dll>\n  nukevoice-inject --pid <pid> <path to nukevoice_hook.dll>\n\noptions:\n  --wait <seconds>  follow the log for this long after injecting (default 15)\n  --no-wait         inject and exit without reading the log"
     );
 }
 

@@ -183,6 +183,14 @@ is really inside.
 nukevoice-inject --name Discord.exe target\release\nukevoice_hook.dll
 ```
 
+`--wait <seconds>` (default 15) follows `%LOCALAPPDATA%\nukevoice\nukevoice.log`
+after injecting and prints what the hook writes, stopping at the report line.
+That closes the loop a silent inject leaves open: the call returning only means a
+remote thread was created, not that the hook found its symbols. Join a call first
+— `discord_voice.node` loads with the voice engine, and `--wait 120` gives it
+time — and the log says which rail installed, which was refused, and which the
+config turned off. `--no-wait` is the old behaviour.
+
 Two remote threads on purpose: the first calls `LoadLibraryW`, the second calls
 the DLL's exported `nukevoice_start`. Doing the work in `DllMain` would run it
 under the loader lock. The address of `nukevoice_start` is not guessed either —
