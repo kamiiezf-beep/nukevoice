@@ -31,6 +31,7 @@
 //! so a failure is a readable line rather than a silent no-op.
 
 use crate::detour::Detour;
+use crate::settings::Actions;
 use crate::{log, Config};
 
 use std::ffi::c_void;
@@ -156,6 +157,10 @@ struct Api {
 
 static API: std::sync::Mutex<Option<Api>> = std::sync::Mutex::new(None);
 
+/// What the config asked for. Written once in `install`, read by `apply_settings`
+/// on whichever thread first captures an instance.
+static ACTIONS: std::sync::Mutex<Option<Actions>> = std::sync::Mutex::new(None);
+
 // Rail 1: sets the sample-rate cap, captures the instance on the way through.
 unsafe extern "system" fn hook_sample_rate_cap(this: *mut c_void, cap: u32) {
     capture(this, "SetVoiceSampleRateCap");
@@ -233,7 +238,9 @@ fn capture(this: *mut c_void, from: &str) {
     }
 }
 
-/// The things that can be done safely once an instance is known.
+/// The things that can be done safely once an instance is known. Each one is
+/// skipped when the config turned it off, and every skip is logged, so the log
+/// answers "did nukevoice touch this?" without reading the ini back.
 fn apply_settings() {
     let guard = API.lock().unwrap_or_else(|e| e.into_inner());
     let Some(api) = guard.as_ref() else { return };
@@ -241,31 +248,48 @@ fn apply_settings() {
     if instance.is_null() {
         return;
     }
+    let actions = (*ACTIONS.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or_default();
     unsafe {
         // Off, because the chain has its own rider and two controllers fighting
         // over the same gain is worse than either one alone.
-        if let Some(agc) = api.agc {
-            agc(instance, false);
-            STATE.agc_disabled.store(true, Ordering::Release);
-            log("automatic gain control: off");
+        match (actions.disable_agc, api.agc) {
+            (true, Some(agc)) => {
+                agc(instance, false);
+                STATE.agc_disabled.store(true, Ordering::Release);
+                log("automatic gain control: off");
+            }
+            (true, None) => log("automatic gain control: wanted off, symbol did not resolve"),
+            (false, _) => log("automatic gain control: left alone by config"),
         }
         // Off, because a gate that closes on a quiet syllable is the exact thing
         // the rider exists to prevent.
-        if let Some(suppression) = api.noise_suppression {
-            suppression(instance, false);
-            log("noise suppression: off");
+        match (actions.disable_noise_suppression, api.noise_suppression) {
+            (true, Some(suppression)) => {
+                suppression(instance, false);
+                log("noise suppression: off");
+            }
+            (true, None) => log("noise suppression: wanted off, symbol did not resolve"),
+            (false, _) => log("noise suppression: left alone by config"),
         }
         // On, so the chain is the only thing processing the mic before it
         // reaches the encoder.
-        if let Some(bypass) = api.bypass_system {
-            bypass(instance, true);
-            log("system input processing: bypassed");
+        match (actions.bypass_system_processing, api.bypass_system) {
+            (true, Some(bypass)) => {
+                bypass(instance, true);
+                log("system input processing: bypassed");
+            }
+            (true, None) => log("system input processing: wanted bypassed, symbol did not resolve"),
+            (false, _) => log("system input processing: left alone by config"),
         }
         // Ask for the widest voice stream the client will accept. Not a gain
         // trick - it is headroom for the limiter's lookahead.
-        if let Some(cap) = api.sample_rate_cap {
-            cap(instance, 48_000);
-            log("voice sample rate cap: 48000");
+        match (actions.sample_rate_cap, api.sample_rate_cap) {
+            (Some(cap), Some(setter)) => {
+                setter(instance, cap);
+                log(&format!("voice sample rate cap: {cap}"));
+            }
+            (Some(cap), None) => log(&format!("voice sample rate cap: wanted {cap}, symbol did not resolve")),
+            (None, _) => log("voice sample rate cap: left at Discord's own"),
         }
     }
 }
@@ -283,6 +307,9 @@ pub fn install(config: &Config) {
     if STATE.installed.swap(true, Ordering::AcqRel) {
         return;
     }
+    *ACTIONS.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.actions);
+    log(&config.actions.describe());
+
     let module = find_module(config.module_wait_ms);
     let Some(module) = module else {
         log("discord_voice.node never appeared; nothing installed");
@@ -321,31 +348,44 @@ pub fn install(config: &Config) {
         });
 
         let mut keep = KEEP.lock().unwrap_or_else(|e| e.into_inner());
-        match Detour::install(sample_rate_cap as *mut u8, hook_sample_rate_cap as *const u8) {
-            Ok(detour) => {
-                ORIGINAL_SAMPLE_RATE_CAP.store(detour.original() as *mut u8, Ordering::Release);
-                keep.push(detour);
-                log("rail installed: SetVoiceSampleRateCap");
+
+        if config.actions.install_rate_cap_rail {
+            match Detour::install(sample_rate_cap as *mut u8, hook_sample_rate_cap as *const u8) {
+                Ok(detour) => {
+                    ORIGINAL_SAMPLE_RATE_CAP.store(detour.original() as *mut u8, Ordering::Release);
+                    keep.push(detour);
+                    log("rail installed: SetVoiceSampleRateCap");
+                }
+                Err(e) => log(&format!("rail refused: SetVoiceSampleRateCap - {e}")),
             }
-            Err(e) => log(&format!("rail refused: SetVoiceSampleRateCap - {e}")),
+        } else {
+            log("rail skipped by config: SetVoiceSampleRateCap");
         }
 
-        match Detour::install(mic_volume as *mut u8, hook_mic_volume as *const u8) {
-            Ok(detour) => {
-                ORIGINAL_MIC_VOLUME.store(detour.original() as *mut u8, Ordering::Release);
-                keep.push(detour);
-                log("rail installed: SetMicVolume");
+        if config.actions.install_mic_volume_rail {
+            match Detour::install(mic_volume as *mut u8, hook_mic_volume as *const u8) {
+                Ok(detour) => {
+                    ORIGINAL_MIC_VOLUME.store(detour.original() as *mut u8, Ordering::Release);
+                    keep.push(detour);
+                    log("rail installed: SetMicVolume");
+                }
+                Err(e) => log(&format!("rail refused: SetMicVolume - {e}")),
             }
-            Err(e) => log(&format!("rail refused: SetMicVolume - {e}")),
+        } else {
+            log("rail skipped by config: SetMicVolume");
         }
 
-        match Detour::install(raw_tap as *mut u8, hook_raw_tap as *const u8) {
-            Ok(detour) => {
-                ORIGINAL_RAW_TAP.store(detour.original() as *mut u8, Ordering::Release);
-                keep.push(detour);
-                log("rail installed: StartRecordingRawSamples");
+        if config.actions.install_raw_tap_rail {
+            match Detour::install(raw_tap as *mut u8, hook_raw_tap as *const u8) {
+                Ok(detour) => {
+                    ORIGINAL_RAW_TAP.store(detour.original() as *mut u8, Ordering::Release);
+                    keep.push(detour);
+                    log("rail installed: StartRecordingRawSamples");
+                }
+                Err(e) => log(&format!("rail refused: StartRecordingRawSamples - {e}")),
             }
-            Err(e) => log(&format!("rail refused: StartRecordingRawSamples - {e}")),
+        } else {
+            log("rail skipped by config: StartRecordingRawSamples");
         }
 
         STATE

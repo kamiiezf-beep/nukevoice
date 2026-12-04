@@ -1,0 +1,36 @@
+; nukevoice - hook configuration
+;
+; Copy to %LOCALAPPDATA%\nukevoice\nukevoice.ini and edit. A missing file is the
+; normal case and means "everything below is on", so this file is only worth
+; creating when something should be off.
+;
+; One bad value refuses the whole file and the log says why; half a config is
+; worse than none. Unknown keys are named in the log and ignored.
+;
+; Log: %LOCALAPPDATA%\nukevoice\nukevoice.log
+;   look for "config ... loaded", the actions line, and "rail installed".
+
+[hooks]
+; How long to wait for discord_voice.node. Discord loads the voice module when
+; you first join a voice channel, which can be minutes after it starts.
+; 1000 .. 86400000 ms.
+module_wait_ms = 1800000
+
+; The two instance-capture rails. At least one must stay true or the Discord
+; instance is never found and nothing else can run.
+set_mic_volume = true
+set_sample_rate_cap = true
+
+; Detour StartRecordingRawSamples to record the std::function blob Discord
+; registers. This is the capture that makes the sample tap finishable; it does
+; not change behaviour on its own.
+start_recording_raw_samples = true
+
+[voice]
+; Applied once, the first time an instance is captured.
+disable_agc = true
+disable_noise_suppression = true
+bypass_system_processing = true
+
+; 8000 .. 48000, or 0 to leave Discord's own cap alone.
+sample_rate_cap = 48000

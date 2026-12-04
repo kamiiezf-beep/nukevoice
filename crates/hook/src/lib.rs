@@ -26,23 +26,40 @@
 
 pub mod detour;
 pub mod discord;
+pub mod settings;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// How the hook behaves. Frozen at build time except for the two knobs the log
-/// and the module wait need, which are read from the environment so a test build
-/// and a shipping build are the same binary.
+/// How the hook behaves.
 pub struct Config {
     /// How long to wait for `discord_voice.node` to appear before giving up.
     pub module_wait_ms: u64,
+    /// Which rails to install and which of Discord's own stages to switch off.
+    pub actions: settings::Actions,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             module_wait_ms: 30 * 60 * 1000,
+            actions: settings::Actions::default(),
         }
+    }
+}
+
+impl Config {
+    /// The defaults, overridden by whatever `nukevoice.ini` says.
+    pub fn load() -> (Self, Vec<String>, Option<String>) {
+        let (loaded, problem) = settings::load();
+        (
+            Self {
+                module_wait_ms: loaded.module_wait_ms,
+                actions: loaded.actions,
+            },
+            loaded.notes,
+            problem,
+        )
     }
 }
 
@@ -92,7 +109,13 @@ pub extern "system" fn nukevoice_start() -> i32 {
         return 0;
     }
     log("nukevoice_start");
-    let config = Config::default();
+    let (config, notes, problem) = Config::load();
+    for note in notes {
+        log(&note);
+    }
+    if let Some(problem) = problem {
+        log(&problem);
+    }
     discord::install(&config);
     log(&discord::report());
     0

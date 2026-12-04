@@ -7,11 +7,11 @@ under it is.**
 
 | crate | what it is | tests |
 |---|---|---|
-| `nukevoice-core` | the audio chain — K-weighting, loudness rider, lookahead limiter | 28 |
-| `nukevoice-scan` | a read-only PE reader — find Discord's voice symbols **by name** | 16 |
-| `nukevoice-hook` | a fail-closed inline x64 detour engine + the Discord DLL and injector | 5 |
+| `nukevoice-core` | the audio chain - K-weighting, loudness rider, lookahead limiter - and the fail-closed ini reader | 43 |
+| `nukevoice-scan` | a read-only PE reader - find Discord's voice symbols **by name** | 16 |
+| `nukevoice-hook` | a fail-closed inline x64 detour engine + the Discord DLL and injector | 15 |
 
-49 tests, zero warnings, `cargo test --workspace --release`.
+74 tests, zero warnings, `cargo test --workspace --release`.
 
 ---
 
@@ -200,7 +200,8 @@ original through the trampoline:
 Then, once an instance is known: AGC **off** (so nothing fights the rider),
 noise suppression **off** (a gate on a quiet syllable is the exact thing the
 rider exists to prevent), system input processing **bypassed**, sample rate cap
-**48000**.
+**48000**. Every one of those is a config key, not a build-time choice — see
+[Configuration](#configuration).
 
 The detour engine refuses anything it cannot fully decode, refuses a function
 too short to hold the 14-byte absolute jump, and re-encodes relocated
@@ -208,19 +209,63 @@ instructions at the trampoline address so RIP-relative operands stay correct.
 Every failure path leaves the target untouched — five tests cover that, including
 "the target was written to anyway" as an explicit assertion.
 
+### Configuration
+
+`%LOCALAPPDATA%\nukevoice\nukevoice.ini`, next to the log. Missing is normal and
+means the defaults, which are the ones this README describes. There is a
+commented copy in `nukevoice.ini.example`; copy it only when something needs to
+be turned off.
+
+```ini
+[hooks]
+module_wait_ms = 1800000
+set_mic_volume = true
+set_sample_rate_cap = true
+start_recording_raw_samples = true
+
+[voice]
+disable_agc = true
+disable_noise_suppression = true
+bypass_system_processing = true
+sample_rate_cap = 48000
+```
+
+Why it is shaped like this:
+
+- **A malformed file is refused whole, not half-applied.** The hook runs inside a
+  live voice engine; a config where one key silently fell back to its default and
+  the rest took effect is a config the user has to read the log to understand. One
+  bad value, one line in the log, all defaults.
+- **A duplicated key is an error, not a last-wins.** Two lines setting the same
+  thing means somebody lost track of one of them.
+- **Typed reads never coerce.** `sample_rate_cap = 48k` fails; `disable_agc =
+  maybe` fails. Values are taken literally after trimming, so a trailing
+  `; comment` is part of the value and fails loudly rather than being cut off
+  mid-value.
+- **Unknown keys are named and ignored**, because a file written for a later
+  build should still run on this one.
+- **Both capture rails off is refused**, because then the instance is never found
+  and every other key in the file is a no-op.
+- `sample_rate_cap = 0` means "leave Discord's own cap alone", which is a
+  different statement from omitting the key and worth being able to say.
+
+The loader is 10 tests in `crates/hook/src/settings.rs` plus 15 in
+`crates/core/src/ini.rs`, all offline, all against the parser rather than against
+the running client.
+
 ### What is verified and what is not
 
-Verified here: the chain (28 tests, measured), the PE reader against the real
-module (16 tests), the detour engine (5 tests), the DLL's exports (3 resolved at
-real function starts), the injector (builds clean, resolves the entry point from
-the export table).
+Verified here: the chain (43 tests, measured), the PE reader against the real
+module (16 tests), the detour engine and the config loader (15 tests), the DLL's
+exports (3 resolved at real function starts), the injector (builds clean, resolves
+the entry point from the export table).
 
 Not verified here: anything that requires running inside Discord. The hook
 cannot be end-to-end tested from this machine without joining a voice channel in
 a live client, so `apply_settings` calling `SetNoiseSuppression(false)` and
 `SetAudioInputBypassSystemProcessing(true)` is untested against a live process.
 The log at `%LOCALAPPDATA%\nukevoice\nukevoice.log` says exactly which rail
-installed and which was refused — read it first.
+installed, which was refused, and which the config turned off — read it first.
 
 **The sample tap is not implemented.** `StartRecordingRawSamples` takes an MSVC
 `std::function`, 64 bytes of implementation-defined layout. Building one from
@@ -243,6 +288,12 @@ the audio comes from.
 cargo build --workspace --release
 cargo test  --workspace --release
 ```
+
+One cargo wart worth knowing: `cargo build -p nukevoice-hook --bins` builds the
+library as an rlib dependency of the injector and never uplifts the cdylib, so
+`target\release\nukevoice_hook.dll` silently stays at its previous build. Build
+`nukevoice-hook` without `--bins` (or the whole workspace) and it appears. The
+check script does it the right way and asserts the export afterwards.
 
 Pre-flight against the installed module (gated, skips cleanly when unset):
 

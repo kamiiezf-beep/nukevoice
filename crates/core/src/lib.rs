@@ -44,10 +44,12 @@
 pub mod kweight;
 pub mod limiter;
 pub mod rider;
+pub mod ini;
 
 pub use kweight::{mean_square_to_lufs, KWeight, SAMPLE_RATE};
 pub use limiter::{soft_limit, Limiter};
 pub use rider::LoudnessRider;
+pub use ini::{Ini, IniError, IniErrorKind};
 
 /// Full-scale for int16.
 pub const FULL_SCALE: f32 = 32768.0;
