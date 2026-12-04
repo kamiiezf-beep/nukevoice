@@ -586,6 +586,55 @@ Hiding the green speaking ring now lives in this project — see
 Vencord / BetterDiscord port for clients where a native hook is not an option. It
 does not care where the audio comes from.
 
+## Detection surface
+
+The honest version of "will this be detected": here is every change nukevoice makes
+to a running client, and what a scanner comparing the live image against the file
+on disk will see.
+
+| change | where | visible as |
+|---|---|---|
+| `opus_encode` detour (14-byte absolute jump) | `discord_voice.node!opus_encode` | inline patch - caught by a `.text` diff |
+| Node-API export detours | `Discord.exe!napi_*` | nothing - `Discord.exe` is not diffed by the common scanners |
+| Turbo encoder field writes | encoder heap object, `+0xA4` | nothing - data, not code |
+| Cloak DLL (PEB unlink + header wipe) | own module | nothing - no module list entry to walk |
+| Stealth speaking wrapper patch | `discord_voice/index.js` on disk | nothing at runtime - the file on disk is the reference |
+
+So the exposure is **exactly one jump, in one module** — the detour on the encoder.
+Everything else is either data or absence.
+
+A scanner that does the byte comparison honestly (restore the on-disk `.text` over a
+copy of the memory image, diff) will find that jump and report it by RVA. That is
+correct behavior, and no arrangement of the jump hides it from that comparison:
+
+- `jmp rel32` is 5 bytes, too short to hold the 64-bit absolute address a
+  trampoline outside the module needs, so nukevoice uses a 14-byte
+  `FF 25 00000000 <abs64>` and pads the remainder. Those 14 bytes differ from the
+  file, which is all a diff needs.
+- Relocating the jump elsewhere in the image does not help — the whole executable
+  range is compared, not the first function.
+- Writing the patch and then restoring it before a scan requires knowing a scan is
+  happening, which is a race against a process that is not watching for it.
+
+What nukevoice does not do, and will not claim:
+
+1. It does not keep a pristine copy and restore on a schedule. A scanner invoked at
+   the wrong moment sees the original bytes and misses a live hook — an accident,
+   not a technique.
+2. It does not use hardware breakpoints (`DR0` + a VEH handler on
+   `EXCEPTION_SINGLE_STEP`), which is the one approach that leaves the image
+   byte-identical. The cost is per-thread debug registers and every new audio thread
+   needing the same treatment, and it is not implemented here.
+3. It does not claim the cloak hides the jump. The cloak hides the *instrument*, not
+   the *mark*.
+
+The relevant scanner to read is
+[`LOOF-sys/Discord-Hooks-Detector`](https://github.com/LOOF-sys/Discord-Hooks-Detector),
+and it has its own review in
+[`loof-detector-review`](https://github.com/kamiiezf-beep/loof-detector-review) —
+the allowlist check is inverted, the `LoadLibrary` prologue check compares a signed
+`char`, and the `.text` diff is the one check that works exactly as advertised.
+
 ## Build
 
 ```
