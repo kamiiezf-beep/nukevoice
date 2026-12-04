@@ -81,6 +81,13 @@ const MEM_RELEASE: u32 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
 
 const INFINITE: u32 = 0xFFFF_FFFF;
+/// How long to wait for `nukevoice_start` to return.
+///
+/// It spawns its own worker and returns, so anything longer than a moment means
+/// the entry point is not the build the user thinks it is. Waiting forever here
+/// would turn a wrong DLL into a hung injector with no output.
+const START_RETURN_MS: u32 = 10_000;
+const WAIT_TIMEOUT: u32 = 258;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -374,8 +381,16 @@ fn inject(pid: u32, dll: &Path) -> Result<String, String> {
         return Err("CreateRemoteThread(nukevoice_start) failed".to_string());
     }
     unsafe {
-        WaitForSingleObject(thread, INFINITE);
+        let waited = WaitForSingleObject(thread, START_RETURN_MS);
         CloseHandle(thread);
+        if waited == WAIT_TIMEOUT {
+            return Err(format!(
+                "{dll} loaded and nukevoice_start was called at {start:p}, but it did not return within {}s - \
+                 an older DLL blocks its remote thread, so close {pid} and use the current build",
+                START_RETURN_MS / 1000,
+                dll = dll.display()
+            ));
+        }
     }
 
     unsafe {
@@ -384,7 +399,7 @@ fn inject(pid: u32, dll: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "loaded {} into pid {pid} at {base:p}; nukevoice_start at {start:p} returned\nlog: %LOCALAPPDATA%\\nukevoice\\nukevoice.log\n(host dir {})",
+        "loaded {} into pid {pid} at {base:p}; nukevoice_start at {start:p} returned and its worker is watching for the voice module\nlog: %LOCALAPPDATA%\\nukevoice\\nukevoice.log\n(host dir {})",
         dll.file_name().unwrap_or_default().to_string_lossy(),
         host.display()
     ))

@@ -9,9 +9,9 @@ under it is.**
 |---|---|---|
 | `nukevoice-core` | the audio chain - K-weighting, loudness rider, lookahead limiter - the ini reader, the WAV reader and the offline renderer | 62 |
 | `nukevoice-scan` | a read-only PE reader - find Discord's voice symbols **by name** | 16 |
-| `nukevoice-hook` | a fail-closed inline x64 detour engine + the Discord DLL and injector | 15 |
+| `nukevoice-hook` | a fail-closed inline x64 detour engine, the Discord DLL and injector, and a reader for the raw-tap `std::function` blob | 24 |
 
-93 tests, zero warnings, `cargo test --workspace --release`.
+102 tests, zero warnings, `cargo test --workspace --release`.
 
 ---
 
@@ -247,11 +247,48 @@ remote thread was created, not that the hook found its symbols. Join a call firs
 time — and the log says which rail installed, which was refused, and which the
 config turned off. `--no-wait` is the old behaviour.
 
-Two remote threads on purpose: the first calls `LoadLibraryW`, the second calls
-the DLL's exported `nukevoice_start`. Doing the work in `DllMain` would run it
-under the loader lock. The address of `nukevoice_start` is not guessed either —
-the DLL is parsed on disk for its export RVA, the module base is read out of the
-target with `EnumProcessModules`, and the two are added.
+Three threads, and each one is there for a different reason. The first remote
+thread calls `LoadLibraryW` — doing that in `DllMain` would run under the loader
+lock. The second calls the exported `nukevoice_start`, whose address is not
+guessed: the DLL is parsed on disk for its export RVA, the module base is read
+out of the target with `EnumProcessModules`, and the two are added. The third is
+spawned by `nukevoice_start` itself, because the install has to poll for
+`discord_voice.node` — up to `module_wait_ms`, half an hour by default, since the
+voice module only loads on the first voice-channel join. `nukevoice_start`
+therefore returns in milliseconds and the injector exits instead of hanging on a
+wait that is measured in minutes. If spawning that worker fails, `nukevoice_start`
+logs it, clears its started flag and returns `1`, so a later injection is not
+silently treated as already running.
+
+That plumbing is checkable without Discord, which is worth doing before trusting
+it with a call. Start any 64-bit process that will never load a voice module and
+inject into it:
+
+```
+notepad
+nukevoice-inject --pid <its pid> --wait 3 nukevoice_hook.dll
+```
+
+```
+loaded nukevoice_hook.dll into pid 13228 at 0x7fffe1670000; nukevoice_start at 0x7fffe1676e20 returned and its worker is watching for the voice module
+  (no report line yet - the voice module may not be loaded; join a call and run with --wait 120)
+```
+
+`0x7fffe1676e20` minus `0x7fffe1670000` is `0x6e20`, which is exactly the export
+RVA the PE parser found on disk — the address arithmetic, the remote loads, the
+export lookup and the log all proven in one command, with nothing to break. With
+`--no-wait` that whole thing takes 37 ms. The log then holds:
+
+```
+[13228] DLL attached
+[13228] nukevoice_start
+[13228] rails[rate_cap=true mic_volume=true raw_tap=true] actions[agc_off=true ns_off=true bypass=true cap=48000]
+```
+
+and the worker sits in its poll loop until the process closes, because
+`discord_voice.node` is not going to appear in notepad. That is the shape of a
+correct injection into a real client too: inject, get your prompt back, join a
+call, and the hook installs the moment the module arrives.
 
 What it installs, and they are all pass-through — capture, then call the
 original through the trampoline:
@@ -320,14 +357,19 @@ the running client.
 ### What is verified and what is not
 
 Verified here: the chain and its offline renderer (62 tests, measured), the PE
-reader against the real module (16 tests), the detour engine and the config
-loader (15 tests), the DLL's exports (3 resolved at real function starts), the
-injector (builds clean, resolves the entry point from the export table).
+reader against the real module (16 tests), the detour engine, the config loader
+and the blob reader (24 tests), the DLL's exports (3 resolved at real function
+starts), and the injector end to end against a live process — a remote
+`LoadLibraryW`, a second remote thread, `nukevoice_start` reached through the
+module base plus its export RVA, and a log line written from inside the target.
+That last one used a process with no voice module, so it proves the plumbing
+without touching anybody's call.
 
-Not verified here: anything that requires running inside Discord. The hook
-cannot be end-to-end tested from this machine without joining a voice channel in
-a live client, so `apply_settings` calling `SetNoiseSuppression(false)` and
-`SetAudioInputBypassSystemProcessing(true)` is untested against a live process.
+Not verified here: anything that requires Discord's voice module to be loaded.
+The hook cannot be end-to-end tested from this machine without joining a voice
+channel in a live client, so `apply_settings` calling `SetNoiseSuppression(false)`
+and `SetAudioInputBypassSystemProcessing(true)` is untested against a live
+process, and the raw-tap blob report has only ever run on synthetic blobs.
 The log at `%LOCALAPPDATA%\nukevoice\nukevoice.log` says exactly which rail
 installed, which was refused, and which the config turned off — read it first.
 
@@ -336,6 +378,40 @@ installed, which was refused, and which the config turned off — read it first.
 Rust would be a guess dressed as code. The rail records the exact blob Discord
 passes in, which is the one piece of ground truth needed to finish it properly.
 This repo ships the capture; it does not ship a fabricated callback.
+
+### Reading the raw tap blob
+
+The log does not stop at a hex dump, because a hex dump is 64 bytes of nobody's
+problem. When the tap registers, the hook logs the object's address and the whole
+blob, then classifies every 8-byte word against the loaded module's real extent:
+
+```
+module image size 0x15A6000
+raw tap registered at 0x000001A27B3F1C40, std::function blob (64 bytes): 4C8B...
+raw tap blob: 64 bytes, module 0x00007FF7A2B40000 + 0x15A6000
+  blob  0.. 7: 0x00007FF7A2B5C1F0  in module, rva 0x1C1F0
+  blob  8..15: 0x000001A27B3F1C40  outside the module
+  ...
+  layout if this is an MSVC x64 std::function (a claim, not a reading): storage 0..47, target 48..55, space 56..63
+  target 0x00007FF7A2B5C220, space 0x0000000000000000; a target inside the storage means the callable is inline, a target in the module means its _Do_call is too
+```
+
+Three things fall out of that, and they are exactly the three things needed to
+finish the tap honestly:
+
+- **whether the callable is inline or heap-allocated** — a `target` equal to the
+  blob's own address means the small-object buffer is in use;
+- **where `_Do_call` lives**, as an RVA into `discord_voice.node`, which is a
+  five-line disassembly away from its signature;
+- **whether the layout claim above is even true for this build**, because a
+  pointer landing in the storage region would falsify it immediately.
+
+The image extent is read from the module's own `PE32+` header (`SizeOfImage`), not
+from the file on disk, and if the header cannot be read the report says so and
+skips the classification rather than inventing a range. The reader itself
+(`crates/hook/src/blob.rs`) is pure, tested against synthetic blobs, and refuses
+to dereference anything: it never reads through a word it classified, so a bogus
+pointer produces a printed value rather than a crash inside somebody's call.
 
 ## Cloak voice
 

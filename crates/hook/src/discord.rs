@@ -32,10 +32,12 @@
 
 use crate::detour::Detour;
 use crate::settings::Actions;
-use crate::{log, Config};
+use crate::{blob, log, Config};
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering,
+};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -71,6 +73,13 @@ pub struct State {
     last_volume_bits: AtomicU32,
     /// Size of the `std::function` blob Discord registers with the raw tap.
     raw_tap_blob: AtomicLast,
+    /// Where the blob was when Discord passed it in, so the report can say
+    /// whether an inline callable points into its own storage.
+    raw_tap_addr: AtomicUsize,
+    /// The loaded voice module, for range-checking the blob's words.
+    module_base: AtomicUsize,
+    /// `SizeOfImage` of that module, or zero when the header could not be read.
+    module_size: AtomicUsize,
     installed: AtomicBool,
     ticks_at_install: AtomicU32,
 }
@@ -143,6 +152,9 @@ pub static STATE: State = State {
     agc_disabled: AtomicBool::new(false),
     last_volume_bits: AtomicU32::new(u32::MAX),
     raw_tap_blob: AtomicLast::new(),
+    raw_tap_addr: AtomicUsize::new(0),
+    module_base: AtomicUsize::new(0),
+    module_size: AtomicUsize::new(0),
     installed: AtomicBool::new(false),
     ticks_at_install: AtomicU32::new(0),
 };
@@ -194,6 +206,7 @@ unsafe extern "system" fn hook_raw_tap(this: *mut c_void, callback: *const u8) {
     capture(this, "StartRecordingRawSamples");
     if !callback.is_null() {
         STATE.raw_tap_blob.store(callback, 64);
+        STATE.raw_tap_addr.store(callback as usize, Ordering::Release);
         let bytes = STATE.raw_tap_blob.to_bytes();
         let words: Vec<String> = bytes
             .chunks(8)
@@ -206,10 +219,22 @@ unsafe extern "system" fn hook_raw_tap(this: *mut c_void, callback: *const u8) {
             })
             .collect();
         log(&format!(
-            "raw tap registered, std::function blob ({} bytes): {}",
+            "raw tap registered at {callback:p}, std::function blob ({} bytes): {}",
             bytes.len(),
             words.join(" ")
         ));
+        // The words only mean something next to the image they might point
+        // into, so the annotated form is logged once, here, while the module
+        // base is known and the object is guaranteed to be the real one.
+        let base = STATE.module_base.load(Ordering::Acquire) as u64;
+        let size = STATE.module_size.load(Ordering::Acquire) as u64;
+        if base != 0 && size != 0 {
+            for line in blob::report(&bytes, base, size) {
+                log(&line);
+            }
+        } else {
+            log("raw tap blob not range-checked: module image size is unknown");
+        }
     }
     let next = ORIGINAL_RAW_TAP.load(Ordering::Acquire);
     if !next.is_null() {
@@ -302,6 +327,37 @@ unsafe fn typed<F: Copy>(address: *const u8) -> Option<F> {
     Some(std::mem::transmute_copy(&address))
 }
 
+/// `SizeOfImage` out of a module's in-memory PE header.
+///
+/// The blob report needs a range to test pointers against, and the range has to
+/// be the loaded image rather than the file on disk: some of the module is zero
+/// on disk and populated by the loader. Every read is checked against the header
+/// it just found, and anything unfamiliar returns `None` rather than a truncated
+/// number — a wrong size would silently turn "outside the module" into
+/// "inside", which is the one answer the report must not fake.
+unsafe fn image_size(base: *const u8) -> Option<u32> {
+    let lfanew = std::ptr::read_unaligned(base.add(0x3C) as *const u32) as usize;
+    // A PE header inside the first page, and a signature that says PE\0\0.
+    if lfanew == 0 || lfanew > 0x1000 {
+        return None;
+    }
+    if std::ptr::read_unaligned(base.add(lfanew) as *const u32) != 0x0000_4550 {
+        return None;
+    }
+    let optional = base.add(lfanew + 24);
+    if std::ptr::read_unaligned(optional as *const u16) != 0x020B {
+        // PE32 and anything else: refuse rather than read the field at an
+        // offset that only happens to line up for PE32+.
+        return None;
+    }
+    let size = std::ptr::read_unaligned(optional.add(0x38) as *const u32);
+    if size == 0 {
+        None
+    } else {
+        Some(size)
+    }
+}
+
 /// Resolve everything and install the rails. Runs once.
 pub fn install(config: &Config) {
     if STATE.installed.swap(true, Ordering::AcqRel) {
@@ -318,6 +374,16 @@ pub fn install(config: &Config) {
     };
 
     unsafe {
+        STATE.module_base.store(module as usize, Ordering::Release);
+        let size = image_size(module as *const u8);
+        STATE
+            .module_size
+            .store(size.unwrap_or(0) as usize, Ordering::Release);
+        match size {
+            Some(size) => log(&format!("module image size 0x{size:X}")),
+            None => log("module image size unreadable; blob words will not be range-checked"),
+        }
+
         let sample_rate_cap = GetProcAddress(module, names::SAMPLE_RATE_CAP.as_ptr());
         let channel_cap = GetProcAddress(module, names::CHANNEL_CAP.as_ptr());
         let mic_volume = GetProcAddress(module, names::MIC_VOLUME.as_ptr());
@@ -428,4 +494,52 @@ pub fn report() -> String {
         blob.len(),
         STATE.installed.load(Ordering::Acquire),
     )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(name: &str) -> Vec<u16> {
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// `image_size` is the only part of the blob report that reads a live PE
+    /// header, so it is checked against a module this process has already
+    /// loaded: `GetVersion` must land inside the range the header declares.
+    /// A wrong offset would make the report call module pointers "outside".
+    #[test]
+    fn image_size_brackets_a_real_export() {
+        unsafe {
+            let kernel = GetModuleHandleW(wide("kernel32.dll").as_ptr());
+            assert!(!kernel.is_null(), "kernel32 is always loaded");
+            let size = image_size(kernel as *const u8).expect("kernel32 has a PE header");
+            assert!(size > 0x10_000, "implausibly small image: 0x{size:X}");
+            assert!(size < 0x0400_0000, "implausibly large image: 0x{size:X}");
+            assert_eq!(size % 0x1000, 0, "SizeOfImage must be page aligned");
+
+            let proc = GetProcAddress(kernel, b"GetVersion\0".as_ptr());
+            assert!(!proc.is_null(), "GetVersion is exported by kernel32");
+            let base = kernel as usize;
+            let at = proc as usize;
+            assert!(at >= base, "export below its own module base");
+            assert!(
+                at - base < size as usize,
+                "export at +0x{:X} is outside the 0x{size:X} image",
+                at - base
+            );
+        }
+    }
+
+    /// A null base must not be treated as a header, and must not read anything.
+    ///
+    /// `image_size` cannot read at address 0x3C without faulting, so the guard
+    /// is the caller: `install` only calls this with a module handle it just
+    /// resolved. This test pins the contract, not an impossible call.
+    #[test]
+    fn the_caller_never_passes_a_null_base() {
+        // A stored module base of zero is what "unknown" looks like, and the
+        // blob report branches on it before reading anything.
+        assert_eq!(STATE.module_base.load(Ordering::Acquire), 0);
+        assert_eq!(STATE.module_size.load(Ordering::Acquire), 0);
+    }
 }

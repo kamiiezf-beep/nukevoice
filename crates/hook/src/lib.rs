@@ -24,6 +24,7 @@
 #![deny(clippy::all)]
 #![allow(clippy::missing_safety_doc)]
 
+pub mod blob;
 pub mod detour;
 pub mod discord;
 pub mod settings;
@@ -99,9 +100,15 @@ pub fn log(message: &str) {
 /// Start the hook. Safe to call more than once; only the first call does
 /// anything.
 ///
-/// This is the entry point the injector calls. It runs on a thread the injector
-/// creates, so it is already out of the loader lock and may allocate, lock and
-/// sleep freely.
+/// This is the entry point the injector calls, on a thread the injector creates,
+/// so it is already out of the loader lock and may allocate, lock and sleep.
+///
+/// It returns immediately and does the install on a worker thread. The install
+/// polls for `discord_voice.node` for up to `module_wait_ms` — thirty minutes by
+/// default — because Discord only loads the voice module on the first
+/// voice-channel join. Doing that on the injector's thread would leave
+/// `nukevoice-inject` hung for the whole wait, and the wait is the point: the
+/// user is expected to join a call after injecting.
 #[no_mangle]
 pub extern "system" fn nukevoice_start() -> i32 {
     if STARTED.swap(true, Ordering::AcqRel) {
@@ -109,6 +116,22 @@ pub extern "system" fn nukevoice_start() -> i32 {
         return 0;
     }
     log("nukevoice_start");
+    match std::thread::Builder::new()
+        .name("nukevoice-init".to_string())
+        .spawn(init)
+    {
+        Ok(_) => 0,
+        Err(e) => {
+            // Nothing was installed, so a later injection gets a clean try.
+            log(&format!("init thread did not start: {e}"));
+            STARTED.store(false, Ordering::Release);
+            1
+        }
+    }
+}
+
+/// The waiting half: read the ini, then poll for the voice module and install.
+fn init() {
     let (config, notes, problem) = Config::load();
     for note in notes {
         log(&note);
@@ -118,7 +141,6 @@ pub extern "system" fn nukevoice_start() -> i32 {
     }
     discord::install(&config);
     log(&discord::report());
-    0
 }
 
 /// Report the current state as a heap-allocated string the caller owns.
