@@ -7,11 +7,11 @@ under it is.**
 
 | crate | what it is | tests |
 |---|---|---|
-| `nukevoice-core` | the audio chain - K-weighting, loudness rider, lookahead limiter - and the fail-closed ini reader | 43 |
+| `nukevoice-core` | the audio chain - K-weighting, loudness rider, lookahead limiter - the ini reader, the WAV reader and the offline renderer | 62 |
 | `nukevoice-scan` | a read-only PE reader - find Discord's voice symbols **by name** | 16 |
 | `nukevoice-hook` | a fail-closed inline x64 detour engine + the Discord DLL and injector | 15 |
 
-74 tests, zero warnings, `cargo test --workspace --release`.
+93 tests, zero warnings, `cargo test --workspace --release`.
 
 ---
 
@@ -138,8 +138,64 @@ wall would also lower spread and sound terrible. What separates "lifted" from
 "squashed" is the rail figure. nukevoice's spread is low while its rail is 0.12%,
 which means the quiet parts moved up, not that the loud parts got maimed.
 
-The WAVs are written to `crates/core/samples/` by the same command. Listen to
+The WAVs are written to `samples/` at the repo root by the same command. Listen to
 case A files `03-flat-gain.wav` and `04-nukevoice.wav` back to back.
+
+## Your own recording
+
+The table above is synthetic material, because that is the only way to compare
+`x2`, `x10` and this chain on identical input. The question a user actually has
+is about their own mic, and that is answerable offline — before anything is
+injected into Discord:
+
+```
+nukevoice-render in.wav out.wav
+nukevoice-render in.wav out.wav --gain-db 12 --target-lufs -17
+```
+
+```
+                before       after     delta
+lufs            -33.98       -7.68    +26.30
+peak            -24.44       -0.38    +24.06
+spread            1.99        2.30     +0.31
+rail             0.00%       2.66%    +2.66%
+
+chain   gain +0.00 dB, rider on, seed -17.0 LUFS, ceiling -0.15 dBFS
+        limiter peak reduction 5.28 dB, rider moved +0.00 .. +29.98 dB
+```
+
+That output is a synthetic 220 Hz tone with a 3 Hz amplitude envelope, kept
+because it shows the mechanics clearly: 26 dB of lift, and the cost of it printed
+next to it as a rail figure. On speech the rail stays near zero and the loudness
+gain is smaller — run it on a real recording and read both lines together, because
+a big number on the `lufs` row with a big number on the `rail` row is a trade,
+not a win.
+
+Input must be 16-bit PCM at 48 kHz. That is not laziness — resampling inside the
+renderer would make every number a measurement of the resampler. It refuses with
+the ffmpeg line to convert with, once:
+
+```
+nukevoice-render: bad.wav: sample rate 44100 Hz; nukevoice runs at 48000 only.
+  Convert first (ffmpeg -i in.wav -ar 48000 -ac 1 out.wav)
+```
+
+Stereo is averaged to mono, which is what a stereo mic capture reduces to before
+it reaches the chain. Averaging is a choice: an artificially upmixed file (mono
+duplicated with ffmpeg's pan law) reads 3 dB quieter than its source because each
+channel holds 1/√2. Real stereo recordings do not have that problem, and a
+downmix by summing would clip instead.
+
+Options: `--gain <x>`, `--gain-db <db>` (−60..60), `--target-lufs <L>` (−60..−5),
+`--max-ride <db>` (0..48), `--ceiling <db>` (−12..<0), `--lookahead <ms>` (1..20),
+`--no-rider` for plain gain plus the limiter. The seed is where the rider starts
+on the first speech, not a clamp — after that it follows limiter reduction, which
+is why a synthetic steady tone overshoots it and a sentence does not.
+
+The measurement helpers live in the library (`crates/core/src/metrics.rs`) rather
+than in the example, so the renderer and the published table are computed by the
+same code. A metric with two implementations is a metric that will disagree with
+itself eventually.
 
 ## Symbol resolution, not offsets
 
@@ -263,10 +319,10 @@ the running client.
 
 ### What is verified and what is not
 
-Verified here: the chain (43 tests, measured), the PE reader against the real
-module (16 tests), the detour engine and the config loader (15 tests), the DLL's
-exports (3 resolved at real function starts), the injector (builds clean, resolves
-the entry point from the export table).
+Verified here: the chain and its offline renderer (62 tests, measured), the PE
+reader against the real module (16 tests), the detour engine and the config
+loader (15 tests), the DLL's exports (3 resolved at real function starts), the
+injector (builds clean, resolves the entry point from the export table).
 
 Not verified here: anything that requires running inside Discord. The hook
 cannot be end-to-end tested from this machine without joining a voice channel in

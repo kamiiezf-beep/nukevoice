@@ -9,4 +9,8 @@ license.workspace = true
 name = "nukevoice_core"
 path = "src/lib.rs"
 
+[[bin]]
+name = "nukevoice-render"
+path = "src/bin/render.rs"
+
 [dependencies]

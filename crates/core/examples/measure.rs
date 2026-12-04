@@ -25,6 +25,7 @@
 //! listened to instead of only tabulated. 16-bit mono 48 kHz, the same format
 //! Discord's encoder is fed.
 
+use nukevoice_core::wav::Wav;
 use nukevoice_core::{measure_lufs, peak_of, Settings, VoiceChain, FRAME_SAMPLES, FULL_SCALE};
 
 /// A speech-shaped test signal.
@@ -125,110 +126,12 @@ fn through_chain(samples: &[f32], settings: Settings) -> Vec<i16> {
     pcm
 }
 
-/// Short-term loudness across 400 ms windows, hopping 100 ms. Pauses are
-/// included on purpose: the spread is about the material, not about the meter.
-fn windows_lufs(pcm: &[i16]) -> Vec<f32> {
-    let window = 48_000 * 400 / 1000;
-    let hop = 48_000 * 100 / 1000;
-    if pcm.len() < window {
-        return vec![measure_lufs(pcm)];
-    }
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start + window <= pcm.len() {
-        out.push(measure_lufs(&pcm[start..start + window]));
-        start += hop;
-    }
-    out
-}
-
-fn percentile(sorted: &[f32], p: f32) -> f32 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() - 1) as f32 * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
-/// Loud-to-quiet gap in LU: the 90th minus the 10th percentile. A gate that is
-/// closed half the time will dominate this, so windows below the silence floor
-/// are dropped first - this measures syllable spread, not pause length.
-///
-/// The first second is skipped: every row starts from a cold rider and a cold
-/// filter, and measuring the fade-in is measuring the start of the file rather
-/// than the behaviour of the processor.
-fn spread_lu(pcm: &[i16]) -> f32 {
-    let first = 48_000; // one second
-    if pcm.len() <= first + 48_000 {
-        return 0.0;
-    }
-    let mut v: Vec<f32> = windows_lufs(&pcm[first..])
-        .into_iter()
-        .filter(|&l| l > -50.0)
-        .collect();
-    if v.len() < 4 {
-        return 0.0;
-    }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    percentile(&v, 0.9) - percentile(&v, 0.1)
-}
-
-/// Samples sitting within half a dB of the rail, as a percentage of the file.
-/// This is the honest distortion proxy for a fixed-ceiling comparison: it is
-/// literally "how much of the output is wall".
-fn rail_pct(pcm: &[i16]) -> f32 {
-    if pcm.is_empty() {
-        return 0.0;
-    }
-    // The rail is 32767; half a dB down from full scale is about 30850.
-    let near = pcm.iter().filter(|&&s| s.abs() >= 30_850).count();
-    100.0 * near as f32 / pcm.len() as f32
-}
-
-/// Energy in the sample-to-sample difference, relative to the signal, in dB.
-///
-/// Kept as a secondary reading. It rises when a waveform gets corners, but it
-/// is dominated by whatever high-frequency content the source already had, so
-/// on a bright signal it under-reports clipping. `rail_pct` is the number to
-/// trust; this one catches gross splatter that never reaches the rail.
-fn edge_energy_db(pcm: &[i16]) -> f32 {
-    let mut signal = 0.0_f64;
-    let mut edge = 0.0_f64;
-    let mut prev = 0.0_f64;
-    for &s in pcm {
-        let x = s as f64 / FULL_SCALE as f64;
-        signal += x * x;
-        let d = x - prev;
-        edge += d * d;
-        prev = x;
-    }
-    if signal <= 0.0 || edge <= 0.0 {
-        return -100.0;
-    }
-    (10.0 * (edge / signal).log10()) as f32
-}
-
-fn write_wav(path: &str, pcm: &[i16]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::File::create(path)?;
-    let data_bytes = (pcm.len() * 2) as u32;
-    f.write_all(b"RIFF")?;
-    f.write_all(&(36 + data_bytes).to_le_bytes())?;
-    f.write_all(b"WAVEfmt ")?;
-    f.write_all(&16u32.to_le_bytes())?; // fmt chunk size
-    f.write_all(&1u16.to_le_bytes())?; // PCM
-    f.write_all(&1u16.to_le_bytes())?; // mono
-    f.write_all(&48_000u32.to_le_bytes())?;
-    f.write_all(&(48_000u32 * 2).to_le_bytes())?; // byte rate
-    f.write_all(&2u16.to_le_bytes())?; // block align
-    f.write_all(&16u16.to_le_bytes())?; // bits
-    f.write_all(b"data")?;
-    f.write_all(&data_bytes.to_le_bytes())?;
-    for &s in pcm {
-        f.write_all(&s.to_le_bytes())?;
-    }
-    Ok(())
-}
+// The metric helpers live in the library, because the offline renderer and
+// this example have to compute the same numbers. Two implementations of a
+// metric is one implementation that will eventually disagree with itself,
+// and the table below is only a description of the chain if it is measured
+// by the same code that measures a user's own recording.
+use nukevoice_core::metrics::{edge_energy_db, rail_pct, spread_lu};
 
 struct Row {
     name: &'static str,
@@ -308,7 +211,7 @@ fn run_case(prefix: &str, source: Vec<f32>, write_files: bool) -> Case {
     if write_files {
         std::fs::create_dir_all("samples").ok();
         for row in &rows {
-            write_wav(&row.file, &row.pcm).expect("write wav");
+            std::fs::write(&row.file, Wav::write_mono(&row.pcm, 48_000)).expect("write wav");
         }
     }
 
