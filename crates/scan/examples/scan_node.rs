@@ -8,40 +8,46 @@
 //! Exit code is 0 only when every symbol the hook depends on resolved. That
 //! makes it usable as a pre-flight check before loading the hook into Discord.
 
+use nukevoice_scan::names;
 use nukevoice_scan::{pdata::Function, Exports, Functions, Pe};
 
-/// The symbols the hook actually needs, in the decoration Discord ships.
+/// The symbols the hook depends on, referenced from the one shared table.
 ///
-/// Kept in one block and named in one place so a Discord update that renames
-/// anything fails here, with a readable message, rather than inside the audio
-/// thread at 3 a.m.
-const REQUIRED: &[(&str, &str)] = &[
+/// Not re-typed here: `nukevoice_scan::names` is the same data the hook resolves
+/// at runtime and the same data `nukevoice-doctor` checks, so a name can only be
+/// wrong in one place. The channel cap is included even though no rail hooks it,
+/// because its absence would mean the module is not the shape this was written
+/// against.
+const REQUIRED: &[(&[u8], &str)] = &[
     (
-        "?SetMicVolume@Discord@@QEAAXM@Z",
-        "input gain; proves the object layout is the one we think",
+        names::MIC_VOLUME,
+        "input gain; rail 2, and the instance is captured through it",
     ),
     (
-        "?SetVoiceSampleRateCap@Discord@@QEAAXI@Z",
-        "the sample-rate ceiling the client accepts",
+        names::SAMPLE_RATE_CAP,
+        "the sample-rate ceiling the client accepts; rail 1",
     ),
     (
-        "?SetVoiceChannelCountCap@Discord@@QEAAXI@Z",
-        "the channel-count ceiling",
+        names::CHANNEL_CAP,
+        "the channel-count ceiling; informational, no rail hooks it",
     ),
     (
-        "?StartRecordingRawSamples@Discord@@QEAAXV?$function@$$A6AXV?$vector@FV?$allocator@F@std@@@std@@_KH@Z@std@@@Z",
-        "the raw int16 mic tap the chain runs on",
+        names::RAW_TAP,
+        "the raw int16 mic tap; rail 3, takes an MSVC std::function",
     ),
     (
-        "?SetAutomaticGainControl@Discord@@QEAAX_N@Z",
+        names::AGC_OFF,
         "turn Discord's own AGC off so it stops fighting the rider",
     ),
     (
-        "?ApplyMediaFilterSettings@Discord@@QEAAXV?$map@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@UFilterSettings@discord@@U?$less@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@2@V?$allocator@U?$pair@$$CBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@UFilterSettings@discord@@@std@@@2@@std@@V?$function@$$A6AXXZ@3@@Z",
-        "the filter-settings entry point; noisy suppression lives here",
+        names::NOISE_SUPPRESSION,
+        "turn Discord's gate off so a quiet syllable survives",
+    ),
+    (
+        names::BYPASS_SYSTEM_PROCESSING,
+        "bypass Discord's input chain so this chain is the only one",
     ),
 ];
-
 /// A one-instruction look at what an address actually starts with. Optimised
 /// builds are full of thunks, and patching a thunk instead of a body is the
 /// single most common way a hook silently stops working.
@@ -201,7 +207,9 @@ fn main() {
     println!("required symbols");
     println!("{}", "-".repeat(78));
     let mut missing = 0;
-    for (name, why) in REQUIRED {
+    for (decorated, why) in REQUIRED {
+        let owned = String::from_utf8_lossy(decorated);
+        let name = owned.trim_end_matches('\0');
         match exports.by_name(name) {
             Some(export) => {
                 println!("  OK   {}", describe(&pe, &functions, export.rva));

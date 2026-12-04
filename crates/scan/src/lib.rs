@@ -31,6 +31,7 @@
 #![deny(clippy::all)]
 
 pub mod exports;
+pub mod names;
 pub mod pdata;
 pub mod pe;
 

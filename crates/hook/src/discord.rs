@@ -48,19 +48,10 @@ extern "system" {
 
 /// The decorated names, in one place.
 ///
-/// These are what the module exports today. `scan_node` verifies them against
-/// the installed build before anyone runs the hook, so a Discord update that
-/// renames one fails a check rather than the hook.
-pub mod names {
-    pub const SAMPLE_RATE_CAP: &[u8] = b"?SetVoiceSampleRateCap@Discord@@QEAAXI@Z\0";
-    pub const CHANNEL_CAP: &[u8] = b"?SetVoiceChannelCountCap@Discord@@QEAAXI@Z\0";
-    pub const MIC_VOLUME: &[u8] = b"?SetMicVolume@Discord@@QEAAXM@Z\0";
-    pub const AGC_OFF: &[u8] = b"?SetAutomaticGainControl@Discord@@QEAAX_N@Z\0";
-    pub const NOISE_SUPPRESSION: &[u8] = b"?SetNoiseSuppression@Discord@@QEAAX_N@Z\0";
-    pub const RAW_TAP: &[u8] = b"?StartRecordingRawSamples@Discord@@QEAAXV?$function@$$A6AXV?$vector@FV?$allocator@F@std@@@std@@_KH@Z@std@@@Z\0";
-    pub const BYPASS_SYSTEM_PROCESSING: &[u8] =
-        b"?SetAudioInputBypassSystemProcessing@Discord@@QEAAX_N@Z\0";
-}
+/// They live in `nukevoice-scan` because every consumer of them is a reader, and
+/// a reader should not have to link the detour engine for a string. The hook
+/// re-exports the module so `discord::names::…` keeps working at the call sites.
+pub use nukevoice_scan::names;
 
 /// Process-wide state. Everything here is written once during install and read
 /// from hooked code afterwards.

@@ -8,10 +8,10 @@ under it is.**
 | crate | what it is | tests |
 |---|---|---|
 | `nukevoice-core` | the audio chain - K-weighting, loudness rider, lookahead limiter - the ini reader, the WAV reader and the offline renderer | 62 |
-| `nukevoice-scan` | a read-only PE reader - find Discord's voice symbols **by name** | 16 |
+| `nukevoice-scan` | a read-only PE reader - find Discord's voice symbols **by name**, and the name table itself | 19 |
 | `nukevoice-hook` | a fail-closed inline x64 detour engine, the Discord DLL and injector, and a reader for the raw-tap `std::function` blob | 24 |
 
-102 tests, zero warnings, `cargo test --workspace --release`.
+107 tests, zero warnings, `cargo test --workspace --release`.
 
 ---
 
@@ -212,7 +212,7 @@ export table, and the hook resolves what it needs by name at runtime.
 cargo run --release -p nukevoice-scan --example scan_node -- <path to discord_voice.node>
 ```
 
-Against 1.0.9270 this reports all six required symbols resolved, at real
+Against 1.0.9270 this reports all seven required symbols resolved, at real
 function starts, zero thunks:
 
 | symbol | RVA | size |
@@ -413,6 +413,45 @@ skips the classification rather than inventing a range. The reader itself
 to dereference anything: it never reads through a word it classified, so a bogus
 pointer produces a printed value rather than a crash inside somebody's call.
 
+## Will it install?
+
+The hook refuses any rail whose symbol it cannot resolve, which is correct and
+also means a Discord update can leave you with a hook that quietly does less than
+you asked. `nukevoice-doctor` answers that before you inject anything:
+
+```
+nukevoice-doctor
+```
+
+```
+found 1 install
+  Discord            1.0.9270   C:\Users\…\app-1.0.9270\modules\discord_voice-1\discord_voice\discord_voice.node
+
+C:\Users\…\discord_voice.node
+  PE32+ x64, image base 0x180000000, 22627768 B, 275 exports, 26151 functions
+
+  role   symbol                                       rva    size  verdict
+  rail   SetVoiceSampleRateCap                 0x000ADEE0     777  real code
+  rail   SetMicVolume                          0x000AD570     796  real code
+  rail   StartRecordingRawSamples              0x000B4B50    1393  real code
+  action SetAutomaticGainControl               0x00097A90     772  real code
+  action SetNoiseSuppression                   0x000973E0     765  real code
+  action SetAudioInputBypassSystemProcessing   0x000A9F40     776  real code
+
+  ready. the hook resolves all six names in this build.
+```
+
+`real code` means the symbol's RVA is the beginning of an entry in the module's
+exception directory — a function the detour engine can decode and patch. A symbol
+that lands *inside* a larger function is reported as such and counted as unusable,
+because that is not what the hook expects and it is better to say so here than to
+find out from a refused detour at runtime. `--all` checks every app directory
+Discord left behind (it keeps several), and `--node <path>` points it at a dump or
+another client.
+
+Exit code 0 is ready, 1 is a symbol it cannot use, 2 is nothing found. It reads a
+file, opens no process, and writes nothing.
+
 ## Cloak voice
 
 Hiding the green speaking ring has nothing to do with the audio chain. It is the
@@ -428,6 +467,9 @@ the audio comes from.
 cargo build --workspace --release
 cargo test  --workspace --release
 ```
+
+That produces `nukevoice_hook.dll`, `nukevoice-inject.exe`, `nukevoice-doctor.exe`
+and `nukevoice-render.exe` in `target\release`.
 
 One cargo wart worth knowing: `cargo build -p nukevoice-hook --bins` builds the
 library as an rlib dependency of the injector and never uplifts the cdylib, so

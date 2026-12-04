@@ -14,6 +14,10 @@ crate-type = ["cdylib", "rlib"]
 name = "nukevoice-inject"
 path = "src/bin/inject.rs"
 
+[[bin]]
+name = "nukevoice-doctor"
+path = "src/bin/doctor.rs"
+
 [dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = ["decoder", "encoder", "block_encoder", "std"] }
 nukevoice-core = { path = "../core" }
