@@ -82,12 +82,15 @@ impl Actions {
 pub struct Loaded {
     pub actions: Actions,
     pub module_wait_ms: u64,
+    /// Whether the injected DLL creates its control panel window.
+    pub show_panel: bool,
     /// Human-readable lines for the log, in the order they were found.
     pub notes: Vec<String>,
 }
 
 pub const SECTION_HOOKS: &str = "hooks";
 pub const SECTION_VOICE: &str = "voice";
+pub const SECTION_PANEL: &str = "panel";
 
 /// Symbol name of the keys the loader understands, per section, for the
 /// unknown-key warning. Kept next to the reads so the two cannot drift.
@@ -97,6 +100,7 @@ const HOOKS_KEYS: &[&str] = &[
     "set_sample_rate_cap",
     "start_recording_raw_samples",
 ];
+const PANEL_KEYS: &[&str] = &["show_panel"];
 const VOICE_KEYS: &[&str] = &[
     "disable_agc",
     "disable_noise_suppression",
@@ -179,12 +183,17 @@ pub fn from_ini(ini: &Ini, defaults: Actions) -> Result<Loaded, String> {
         };
     }
 
-    for section in [SECTION_HOOKS, SECTION_VOICE] {
-        let known = if section == SECTION_HOOKS {
-            HOOKS_KEYS
-        } else {
-            VOICE_KEYS
-        };
+    // Default on. The panel is how the hook is visible at all, and a hook nobody
+    // can see is a hook nobody can tell is running.
+    let show_panel = ini
+        .get_bool(SECTION_PANEL, "show_panel")?
+        .unwrap_or(true);
+
+    for (section, known) in [
+        (SECTION_HOOKS, HOOKS_KEYS),
+        (SECTION_VOICE, VOICE_KEYS),
+        (SECTION_PANEL, PANEL_KEYS),
+    ] {
         for key in ini.keys(section) {
             if !known.contains(&key) {
                 notes.push(format!("unknown key ignored: [{section}] {key}"));
@@ -192,7 +201,9 @@ pub fn from_ini(ini: &Ini, defaults: Actions) -> Result<Loaded, String> {
         }
     }
     for section in ini.sections() {
-        if !section.eq_ignore_ascii_case(SECTION_HOOKS) && !section.eq_ignore_ascii_case(SECTION_VOICE)
+        if !section.eq_ignore_ascii_case(SECTION_HOOKS)
+            && !section.eq_ignore_ascii_case(SECTION_VOICE)
+            && !section.eq_ignore_ascii_case(SECTION_PANEL)
         {
             notes.push(format!("unknown section ignored: [{section}]"));
         }
@@ -201,6 +212,7 @@ pub fn from_ini(ini: &Ini, defaults: Actions) -> Result<Loaded, String> {
     Ok(Loaded {
         actions,
         module_wait_ms,
+        show_panel,
         notes,
     })
 }
@@ -222,6 +234,7 @@ pub fn load() -> (Loaded, Option<String>) {
     let defaults = Loaded {
         actions: Actions::default(),
         module_wait_ms: 30 * 60 * 1_000,
+        show_panel: true,
         notes: Vec::new(),
     };
     let path = config_path();

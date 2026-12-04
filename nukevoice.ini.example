@@ -34,3 +34,13 @@ bypass_system_processing = true
 
 ; 8000 .. 48000, or 0 to leave Discord's own cap alone.
 sample_rate_cap = 48000
+
+[panel]
+; The control panel window. It opens the moment the DLL is injected and shows
+; the module base, the captured instance, which rails installed, the blob size,
+; the rate cap Discord asked for, and the mic volume Discord last set. Four
+; buttons: re-apply the settings above, copy the report, open the log, close.
+;
+; Closing the window does not remove the hook. Set this to false to inject with
+; no window at all.
+show_panel = true

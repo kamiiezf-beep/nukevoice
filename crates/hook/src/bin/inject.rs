@@ -95,6 +95,9 @@ fn main() {
     let mut target_name: Option<String> = None;
     let mut dll: Option<String> = None;
     let mut watch: u64 = 15;
+    let mut voice = false;
+    let mut wait_module: u64 = 300;
+    let mut list = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -102,6 +105,11 @@ fn main() {
             "--name" => target_name = args.next(),
             "--wait" => watch = args.next().and_then(|v| v.parse().ok()).unwrap_or(15),
             "--no-wait" => watch = 0,
+            "--voice" => voice = true,
+            "--wait-module" => {
+                wait_module = args.next().and_then(|v| v.parse().ok()).unwrap_or(300)
+            }
+            "--list" => list = true,
             "--help" | "-h" => {
                 usage();
                 std::process::exit(0);
@@ -113,6 +121,32 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    // `--voice` on its own means "the Discord renderer that owns the call".
+    let name = match (&target_name, voice) {
+        (Some(name), _) => Some(name.clone()),
+        (None, true) if target_pid.is_none() => Some("Discord.exe".to_string()),
+        _ => None,
+    };
+
+    if list {
+        let wanted = name.clone().unwrap_or_else(|| "Discord.exe".to_string());
+        let pids = find_pids_by_name(&wanted);
+        if pids.is_empty() {
+            eprintln!("no process named {wanted} is running");
+            std::process::exit(1);
+        }
+        println!("{:<8}{:<8}{}", "pid", "voice", "process");
+        for pid in pids {
+            println!(
+                "{:<8}{:<8}{}",
+                pid,
+                if has_module(pid, VOICE_MODULE) { "yes" } else { "-" },
+                wanted
+            );
+        }
+        return;
     }
 
     let Some(dll) = dll else {
@@ -127,19 +161,11 @@ fn main() {
         }
     };
 
-    let pid = match (target_pid, &target_name) {
-        (Some(pid), _) => pid,
-        (None, Some(name)) => match find_pid_by_name(name) {
-            Some(pid) => pid,
-            None => {
-                eprintln!("no process named {name} is running");
-                std::process::exit(1);
-            }
-        },
-        (None, None) => {
-            eprintln!("give --pid or --name");
-            usage();
-            std::process::exit(2);
+    let pid = match resolve_target(target_pid, name.as_deref(), voice, wait_module) {
+        Ok(pid) => pid,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
     };
 
@@ -203,12 +229,112 @@ fn watch_log(seconds: u64) {
 
 fn usage() {
     eprintln!(
-        "usage:\n  nukevoice-inject --name Discord.exe <path to nukevoice_hook.dll>\n  nukevoice-inject --pid <pid> <path to nukevoice_hook.dll>\n\noptions:\n  --wait <seconds>  follow the log for this long after injecting (default 15)\n  --no-wait         inject and exit without reading the log"
+        "usage:\n\
+         \x20 nukevoice-inject --voice [--wait-module <seconds>] <path to nukevoice_hook.dll>\n\
+         \x20 nukevoice-inject --name <process.exe> [--voice] <path to nukevoice_hook.dll>\n\
+         \x20 nukevoice-inject --pid <pid> [--voice] <path to nukevoice_hook.dll>\n\
+         \x20 nukevoice-inject --list [--name <process.exe>]\n\
+         \n\
+         options:\n\
+         \x20 --voice            target the process that has discord_voice.node loaded\n\
+         \x20                    (with no --name or --pid, that means Discord.exe)\n\
+         \x20 --wait-module <s>  how long --voice waits for a call to start (default 300)\n\
+         \x20 --list             show matching processes and whether each has the voice module\n\
+         \x20 --wait <seconds>   follow the log for this long after injecting (default 15)\n\
+         \x20 --no-wait          inject and exit without reading the log"
     );
 }
 
-/// Process image name, e.g. `Discord.exe`, compared case-insensitively.
-fn find_pid_by_name(wanted: &str) -> Option<u32> {
+/// The module that only exists once the voice engine is up.
+const VOICE_MODULE: &str = "discord_voice.node";
+
+/// Decide which pid to inject into, and say so when the choice is not obvious.
+///
+/// Discord runs five processes with the same image name and only the renderer
+/// that owns a call has `discord_voice.node`. Picking the first match works
+/// exactly once out of five, and the failure is silent for half an hour: the
+/// hook installs, finds no module, and exits its wait loop. `--voice` is the
+/// answer, and it waits, because joining a call is something the user does after
+/// running the command, not before.
+fn resolve_target(
+    pid: Option<u32>,
+    name: Option<&str>,
+    voice: bool,
+    wait_module: u64,
+) -> Result<u32, String> {
+    if let Some(pid) = pid {
+        if !voice {
+            return Ok(pid);
+        }
+        return wait_for_voice(Some(pid), None, wait_module);
+    }
+    let Some(name) = name else {
+        return Err("give --pid, --name, or --voice".to_string());
+    };
+    let pids = find_pids_by_name(name);
+    if pids.is_empty() {
+        return Err(format!("no process named {name} is running"));
+    }
+    if !voice {
+        if pids.len() > 1 {
+            eprintln!(
+                "warning: {} processes named {name}; using pid {}. \
+                 --voice targets the one that owns the call, --list shows them",
+                pids.len(),
+                pids[0]
+            );
+        }
+        return Ok(pids[0]);
+    }
+    wait_for_voice(None, Some(name), wait_module)
+}
+
+/// Poll until a process has the voice module, then return its pid.
+///
+/// `explicit` pins one pid; `name` re-enumerates each round, because Discord
+/// starts renderers lazily and replaces them between calls.
+fn wait_for_voice(explicit: Option<u32>, name: Option<&str>, wait_module: u64) -> Result<u32, String> {
+    let start = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(wait_module);
+    let mut announced = false;
+    loop {
+        let candidates: Vec<u32> = match (explicit, name) {
+            (Some(pid), _) => vec![pid],
+            (None, Some(name)) => find_pids_by_name(name),
+            (None, None) => Vec::new(),
+        };
+        for pid in &candidates {
+            if has_module(*pid, VOICE_MODULE) {
+                eprintln!("voice module found in pid {pid}");
+                return Ok(*pid);
+            }
+        }
+        if !announced {
+            match (explicit, name) {
+                (Some(pid), _) => eprintln!(
+                    "pid {pid} does not have {VOICE_MODULE} loaded; waiting up to {wait_module}s \
+                     (join a voice channel)"
+                ),
+                (_, Some(name)) => eprintln!(
+                    "no {name} process has {VOICE_MODULE} yet; waiting up to {wait_module}s \
+                     (join a voice channel)"
+                ),
+                _ => {}
+            }
+            announced = true;
+        }
+        if start.elapsed() >= budget {
+            return Err(format!(
+                "gave up after {wait_module}s: no process had {VOICE_MODULE} loaded. \
+                 Join a voice channel and try again, or raise --wait-module."
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Every pid whose image name matches, case-insensitively.
+fn find_pids_by_name(wanted: &str) -> Vec<u32> {
     let mut ids = vec![0u32; 8192];
     let mut needed = 0u32;
     let ok = unsafe {
@@ -219,8 +345,9 @@ fn find_pid_by_name(wanted: &str) -> Option<u32> {
         )
     };
     if ok == 0 {
-        return None;
+        return Vec::new();
     }
+    let mut out = Vec::new();
     let count = (needed as usize / 4).min(ids.len());
     for &pid in &ids[..count] {
         if pid == 0 {
@@ -245,10 +372,27 @@ fn find_pid_by_name(wanted: &str) -> Option<u32> {
             .and_then(OsStr::to_str)
             .unwrap_or("");
         if file.eq_ignore_ascii_case(wanted) {
-            return Some(pid);
+            out.push(pid);
         }
     }
-    None
+    out
+}
+
+/// Does this pid have the module loaded right now?
+///
+/// A process we cannot open counts as "no": the answer is used to choose a
+/// target, and injecting into something we cannot inspect is not a choice worth
+/// making.
+fn has_module(pid: u32, wanted: &str) -> bool {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let found = module_named(handle, wanted).is_some();
+    unsafe {
+        CloseHandle(handle);
+    }
+    found
 }
 
 /// Where `nukevoice_start` lives inside the DLL, as an RVA, read from the file.
@@ -264,8 +408,18 @@ fn start_export_rva(dll: &Path) -> Result<u32, String> {
 
 /// The module's load address in the target, matched by file name.
 fn module_base_in(process: *mut c_void, dll: &Path) -> Option<*mut c_void> {
-    let wanted = dll.file_name()?.to_string_lossy().to_lowercase();
-    let mut modules = vec![std::ptr::null_mut::<c_void>(); 1024];
+    let wanted = dll.file_name()?.to_string_lossy().to_string();
+    module_named(process, &wanted)
+}
+
+/// The base address of a module by file name, or `None`.
+///
+/// Both the "which process owns the call" question and the "where did the DLL
+/// land" question are this one loop, so they cannot disagree about what a loaded
+/// module looks like.
+fn module_named(process: *mut c_void, wanted: &str) -> Option<*mut c_void> {
+    let wanted = wanted.to_lowercase();
+    let mut modules = vec![std::ptr::null_mut::<c_void>(); 2048];
     let mut needed = 0u32;
     let ok = unsafe {
         EnumProcessModules(

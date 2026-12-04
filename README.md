@@ -9,9 +9,9 @@ under it is.**
 |---|---|---|
 | `nukevoice-core` | the audio chain - K-weighting, loudness rider, lookahead limiter - the ini reader, the WAV reader and the offline renderer | 62 |
 | `nukevoice-scan` | a read-only PE reader - find Discord's voice symbols **by name**, and the name table itself | 19 |
-| `nukevoice-hook` | a fail-closed inline x64 detour engine, the Discord DLL and injector, and a reader for the raw-tap `std::function` blob | 24 |
+| `nukevoice-hook` | a fail-closed inline x64 detour engine, the Discord DLL and injector, a control-panel window, and a reader for the raw-tap `std::function` blob | 28 |
 
-107 tests, zero warnings, `cargo test --workspace --release`.
+111 tests, zero warnings, `cargo test --workspace --release`.
 
 ---
 
@@ -233,6 +233,59 @@ function boundary in the image (26,151 functions covering 12.3 MB of a 14.6 MB
 `.text`), so it can say whether a symbol is a thunk and which function an address
 is really inside.
 
+## The panel
+
+The DLL creates a window when it loads. Not a tray icon, not a log tail — a window
+inside Discord's process, reading the same atomics the detours write.
+
+```
+┌──────────────────────────────────────────────────┐
+│ nukevoice                                        │
+│ pid 11584  ·  waiting for discord_voice.node     │
+│                                                  │
+│ rails            0 of 3 installed                │
+│ instance         waiting for the first voice call│
+│ raw tap blob     none yet - start a call         │
+│ rate cap seen    not called yet                  │
+│ mic volume       not called yet                  │
+│ uptime           00:33                           │
+│                                                  │
+│ [Re-apply settings] [Copy report] [Open log] [Close] │
+└──────────────────────────────────────────────────┘
+```
+
+It opens **before** the install, not after, because the install blocks until
+`discord_voice.node` exists — up to half an hour — and a window that appears half
+an hour after the injection is a window nobody connects to the injection. So the
+first frame says "waiting", the uptime ticks from the moment the DLL attached, and
+each row turns green as the thing it describes actually happens.
+
+Why a window and not a log: a second process reading a file has a poll interval, a
+stale read, and a copy of the truth that can disagree with the hook. This is the
+hook talking about itself with nothing in between.
+
+Why hand-painted and not a toolkit: a toolkit is a dependency tree inside somebody
+else's audio process. This is `user32` + `gdi32`, one window, two fonts, four
+rectangles that behave like buttons, and a 250 ms timer that asks for a repaint.
+Nothing allocates on the paint path.
+
+| row | what it means |
+|---|---|
+| rails | how many of the three detours have a live trampoline — what installed, not what was asked for |
+| instance | the live `Discord*`, captured from the first hooked call |
+| raw tap blob | bytes captured from `StartRecordingRawSamples`; the input to the sample tap |
+| rate cap seen | the cap Discord itself passed in, which is the client's own idea of the ceiling |
+| mic volume | the last value Discord pushed through `SetMicVolume` |
+| uptime | since `DllMain`, so the first frame proves the timer is running |
+
+`Re-apply settings` runs the config again against the captured instance — the hook
+applies it once, on first capture, so an ini edit otherwise needs a restart.
+`Copy report` puts the same line the log ends with on the clipboard. `Open log`
+opens `%LOCALAPPDATA%\nukevoice\nukevoice.log`. `Close` closes the window; the
+detours stay installed, and the exported `nukevoice_panel` raises it again.
+
+`[panel] show_panel = false` injects with no window.
+
 ## The hook
 
 ```
@@ -246,6 +299,34 @@ remote thread was created, not that the hook found its symbols. Join a call firs
 — `discord_voice.node` loads with the voice engine, and `--wait 120` gives it
 time — and the log says which rail installed, which was refused, and which the
 config turned off. `--no-wait` is the old behaviour.
+
+Discord runs five processes with the same image name and **only the renderer that
+owns a call has `discord_voice.node`**. Picking the first match works exactly once
+out of five, and the failure is quiet: the hook installs, finds no module, and
+waits out its budget. So:
+
+```
+nukevoice-inject --list
+```
+
+```
+pid     voice   process
+11584   yes     Discord.exe
+2232    -       Discord.exe
+...
+```
+
+and `--voice` targets the one that has the module, waiting for it if no call has
+started yet:
+
+```
+nukevoice-inject --voice --wait-module 600 target\release\nukevoice_hook.dll
+```
+
+`--wait-module` defaults to 300 s and is separate from `--wait`: the first is how
+long to look for the process that owns the call, the second is how long to follow
+the log afterwards. `--voice` with no `--name` means `Discord.exe`; with `--name`
+it works for any client.
 
 Three threads, and each one is there for a different reason. The first remote
 thread calls `LoadLibraryW` — doing that in `DllMain` would run under the loader

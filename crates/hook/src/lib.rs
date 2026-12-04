@@ -27,6 +27,7 @@
 pub mod blob;
 pub mod detour;
 pub mod discord;
+pub mod panel;
 pub mod settings;
 
 use std::ffi::c_void;
@@ -38,6 +39,8 @@ pub struct Config {
     pub module_wait_ms: u64,
     /// Which rails to install and which of Discord's own stages to switch off.
     pub actions: settings::Actions,
+    /// Whether to create the control panel window once the rails are in.
+    pub show_panel: bool,
 }
 
 impl Default for Config {
@@ -45,6 +48,7 @@ impl Default for Config {
         Self {
             module_wait_ms: 30 * 60 * 1000,
             actions: settings::Actions::default(),
+            show_panel: true,
         }
     }
 }
@@ -57,6 +61,7 @@ impl Config {
             Self {
                 module_wait_ms: loaded.module_wait_ms,
                 actions: loaded.actions,
+                show_panel: loaded.show_panel,
             },
             loaded.notes,
             problem,
@@ -65,6 +70,11 @@ impl Config {
 }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// `GetTickCount64` when the DLL attached, low 32 bits. The panel shows uptime
+/// from here until the rails are in, so the first frame already proves the timer
+/// is running instead of showing a dash that looks like a dead window.
+pub static ATTACHED_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -139,8 +149,25 @@ fn init() {
     if let Some(problem) = problem {
         log(&problem);
     }
+    // The panel comes first. `install` blocks until `discord_voice.node` exists,
+    // which can be the whole wait budget, and a window that appears half an hour
+    // after the injection is a window nobody connects to the injection. Opening
+    // it here means the first frame says "waiting" and the rows fill in live.
+    if config.show_panel {
+        panel::show();
+    } else {
+        log("panel skipped by config: show_panel = false");
+    }
     discord::install(&config);
     log(&discord::report());
+}
+
+/// Raise the panel again after it was closed. The hook keeps running either way;
+/// this only re-creates the window.
+#[no_mangle]
+pub extern "system" fn nukevoice_panel() -> i32 {
+    panel::show();
+    0
 }
 
 /// Report the current state as a heap-allocated string the caller owns.
@@ -174,7 +201,16 @@ use std::os::raw::c_char;
 pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
+        // A kernel32 call is safe under the loader lock; nothing here allocates,
+        // opens a file or takes another lock, which is the only rule that matters
+        // inside DllMain.
+        ATTACHED_AT.store((unsafe { GetTickCount64() } & 0xFFFF_FFFF) as u32, Ordering::Release);
         log("DLL attached");
     }
     1
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount64() -> u64;
 }

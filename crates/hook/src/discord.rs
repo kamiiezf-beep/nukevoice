@@ -44,6 +44,7 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const u8;
     fn GetTickCount64() -> u64;
+    fn GetCurrentProcessId() -> u32;
 }
 
 /// The decorated names, in one place.
@@ -73,6 +74,10 @@ pub struct State {
     module_size: AtomicUsize,
     installed: AtomicBool,
     ticks_at_install: AtomicU32,
+    /// The last cap Discord passed to `SetVoiceSampleRateCap`, or zero. Shown in
+    /// the panel because it is the one number that proves the client's own idea
+    /// of the ceiling, rather than this project's.
+    rate_cap_seen: AtomicU32,
 }
 
 /// A 64-byte copy of an MSVC `std::function`, plus how many bytes were read.
@@ -148,6 +153,7 @@ pub static STATE: State = State {
     module_size: AtomicUsize::new(0),
     installed: AtomicBool::new(false),
     ticks_at_install: AtomicU32::new(0),
+    rate_cap_seen: AtomicU32::new(0),
 };
 
 /// The resolved addresses, held so the setters can be called later.
@@ -167,6 +173,9 @@ static ACTIONS: std::sync::Mutex<Option<Actions>> = std::sync::Mutex::new(None);
 // Rail 1: sets the sample-rate cap, captures the instance on the way through.
 unsafe extern "system" fn hook_sample_rate_cap(this: *mut c_void, cap: u32) {
     capture(this, "SetVoiceSampleRateCap");
+    if STATE.rate_cap_seen.swap(cap, Ordering::AcqRel) != cap {
+        log(&format!("discord set the sample-rate cap to {cap} Hz"));
+    }
     let next = ORIGINAL_SAMPLE_RATE_CAP.load(Ordering::Acquire);
     if !next.is_null() {
         let original: unsafe extern "system" fn(*mut c_void, u32) = std::mem::transmute(next);
@@ -473,6 +482,113 @@ fn find_module(wait_ms: u64) -> Option<*mut c_void> {
 
 fn now_ms() -> u64 {
     unsafe { GetTickCount64() }
+}
+
+/// A point-in-time copy of the hook's state, for the panel.
+///
+/// Everything here is read with `Acquire`/`Relaxed` loads from the same atomics
+/// the hooked code writes, so a snapshot can be one frame stale but can never be
+/// torn: each field is a single atomic read.
+pub struct Snapshot {
+    pub module_base: usize,
+    pub module_size: usize,
+    pub instance: *mut c_void,
+    /// How many of the three rails have a live trampoline. A rail that was
+    /// refused leaves its original null, so this is the count of what actually
+    /// installed rather than what was asked for.
+    pub rails: usize,
+    pub blob_len: usize,
+    pub rate_cap_seen: u32,
+    pub last_volume: Option<f32>,
+    pub installed: bool,
+    pub uptime_ms: u64,
+}
+
+impl Snapshot {
+    /// One line for under the title: which build this is watching.
+    pub fn headline(&self) -> String {
+        let pid = unsafe { GetCurrentProcessId() };
+        if self.module_base == 0 {
+            return format!("pid {pid}  ·  waiting for discord_voice.node to load");
+        }
+        format!(
+            "pid {pid}  ·  discord_voice.node {:p}  ·  image 0x{:X}",
+            self.module_base as *const c_void, self.module_size
+        )
+    }
+
+    /// `mm:ss` since the DLL attached, or `--:--` in the impossible case that the
+    /// tick counter read back as zero.
+    pub fn uptime(&self) -> String {
+        if self.uptime_ms == 0 {
+            return "--:--".to_string();
+        }
+        let seconds = self.uptime_ms / 1000;
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+pub fn snapshot() -> Snapshot {
+    let rails = [
+        ORIGINAL_SAMPLE_RATE_CAP.load(Ordering::Acquire),
+        ORIGINAL_MIC_VOLUME.load(Ordering::Acquire),
+        ORIGINAL_RAW_TAP.load(Ordering::Acquire),
+    ]
+    .iter()
+    .filter(|p| !p.is_null())
+    .count();
+
+    let bits = STATE.last_volume_bits.load(Ordering::Acquire);
+    let ticks = {
+        let installed = STATE.ticks_at_install.load(Ordering::Acquire);
+        if installed != 0 {
+            installed
+        } else {
+            crate::ATTACHED_AT.load(Ordering::Acquire)
+        }
+    } as u64;
+    let now = now_ms() & 0xFFFF_FFFF;
+
+    Snapshot {
+        module_base: STATE.module_base.load(Ordering::Acquire),
+        module_size: STATE.module_size.load(Ordering::Acquire),
+        instance: STATE.instance.load(Ordering::Acquire),
+        rails,
+        blob_len: STATE.raw_tap_blob.to_bytes().len(),
+        rate_cap_seen: STATE.rate_cap_seen.load(Ordering::Acquire),
+        // `u32::MAX` is the sentinel for "never called"; every float that is not
+        // a NaN has a different bit pattern, so this cannot collide with a real
+        // volume of 1.0 or 0.0.
+        last_volume: if bits == u32::MAX {
+            None
+        } else {
+            Some(f32::from_bits(bits))
+        },
+        installed: STATE.installed.load(Ordering::Acquire),
+        uptime_ms: if ticks == 0 {
+            0
+        } else {
+            now.saturating_sub(ticks) & 0xFFFF_FFFF
+        },
+    }
+}
+
+/// Run `apply_settings` again against the captured instance.
+///
+/// The hook applies the config once, the first time Discord hands it a live
+/// `Discord*`. That is the right default — nothing to fight over — but it also
+/// means an ini edit needs a restart, and a call that started before the module
+/// was hooked has already had its settings set. This is the manual override: same
+/// code path, same guards, called from the panel button instead of from
+/// `capture`.
+pub fn reapply() -> &'static str {
+    if STATE.instance.load(Ordering::Acquire).is_null() {
+        log("re-apply requested before an instance exists; nothing to apply to");
+        return "no instance yet - join a voice channel";
+    }
+    apply_settings();
+    log("settings re-applied from the panel");
+    "settings re-applied"
 }
 
 /// Called from the exported entry point once the process is past loader lock.
