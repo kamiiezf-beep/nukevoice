@@ -1,0 +1,12 @@
+[package]
+name = "nukevoice-core"
+description = "The audio half of nukevoice: a lookahead limiter and a loudness rider that together beat plain gain at the same peak ceiling."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nukevoice_core"
+path = "src/lib.rs"
+
+[dependencies]

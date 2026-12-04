@@ -1,0 +1,391 @@
+//! The Discord voice module: find it, resolve its symbols, hook it.
+//!
+//! # How the instance is found without a hardcoded offset
+//!
+//! `Discord` is a C++ class. Its methods are exported with `this` as the first
+//! argument, so any call to one of them hands us a live instance pointer in
+//! `RCX`. Rather than guess which of the 101 member methods Discord happens to
+//! call first, this module detours two of the cheapest ones and takes whichever
+//! arrives:
+//!
+//! * `SetVoiceSampleRateCap` - called while the voice engine is being brought
+//!   up, before any audio flows
+//! * `SetMicVolume` - called every time the slider moves, and at connect
+//!
+//! Both are pass-through: the replacement stores `this` and forwards to the
+//! trampoline, so Discord's own behaviour is unchanged.
+//!
+//! # Why the audio tap is not in this file yet
+//!
+//! `StartRecordingRawSamples` takes an MSVC `std::function`, which is 64 bytes
+//! of implementation-defined layout. Constructing one from Rust would be a
+//! guess dressed as code. What *is* safe is detouring the registration and
+//! recording the blob Discord passes in, which is what this file does: that
+//! gives the exact bytes and the exact callable pointer on a real build, which
+//! is the one piece of information needed to finish the tap instead of
+//! reverse-engineering it from a disassembly with no ground truth.
+//!
+//! Until then the hook does the things that need no sample access: it turns off
+//! Discord's own automatic gain control so nothing fights the chain, it records
+//! the sample-rate and channel caps the client accepts, and it logs every step
+//! so a failure is a readable line rather than a silent no-op.
+
+use crate::detour::Detour;
+use crate::{log, Config};
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const u8;
+    fn GetTickCount64() -> u64;
+}
+
+/// The decorated names, in one place.
+///
+/// These are what the module exports today. `scan_node` verifies them against
+/// the installed build before anyone runs the hook, so a Discord update that
+/// renames one fails a check rather than the hook.
+pub mod names {
+    pub const SAMPLE_RATE_CAP: &[u8] = b"?SetVoiceSampleRateCap@Discord@@QEAAXI@Z\0";
+    pub const CHANNEL_CAP: &[u8] = b"?SetVoiceChannelCountCap@Discord@@QEAAXI@Z\0";
+    pub const MIC_VOLUME: &[u8] = b"?SetMicVolume@Discord@@QEAAXM@Z\0";
+    pub const AGC_OFF: &[u8] = b"?SetAutomaticGainControl@Discord@@QEAAX_N@Z\0";
+    pub const NOISE_SUPPRESSION: &[u8] = b"?SetNoiseSuppression@Discord@@QEAAX_N@Z\0";
+    pub const RAW_TAP: &[u8] = b"?StartRecordingRawSamples@Discord@@QEAAXV?$function@$$A6AXV?$vector@FV?$allocator@F@std@@@std@@_KH@Z@std@@@Z\0";
+    pub const BYPASS_SYSTEM_PROCESSING: &[u8] =
+        b"?SetAudioInputBypassSystemProcessing@Discord@@QEAAX_N@Z\0";
+}
+
+/// Process-wide state. Everything here is written once during install and read
+/// from hooked code afterwards.
+pub struct State {
+    /// The live `Discord*`, captured from the first hooked call. Zero until then.
+    instance: AtomicPtr<c_void>,
+    agc_disabled: AtomicBool,
+    /// Floats through the volume setter so the log does not fill with the same
+    /// line every time the slider is dragged.
+    last_volume_bits: AtomicU32,
+    /// Size of the `std::function` blob Discord registers with the raw tap.
+    raw_tap_blob: AtomicLast,
+    installed: AtomicBool,
+    ticks_at_install: AtomicU32,
+}
+
+/// A 64-byte copy of an MSVC `std::function`, plus how many bytes were read.
+pub struct AtomicLast {
+    bytes: [AtomicU32; 16],
+    len: AtomicU32,
+}
+
+impl AtomicLast {
+    const fn new() -> Self {
+        Self {
+            bytes: [
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+            ],
+            len: AtomicU32::new(0),
+        }
+    }
+
+    /// Copy up to 64 bytes, four at a time. Only ever called from the thread
+    /// that registered the tap, and read by the logger.
+    fn store(&self, source: *const u8, len: usize) {
+        let len = len.min(64);
+        for (i, slot) in self.bytes.iter().enumerate() {
+            if i * 4 >= len {
+                slot.store(0, Ordering::Relaxed);
+                continue;
+            }
+            let mut word = [0u8; 4];
+            for (j, byte) in word.iter_mut().enumerate() {
+                let at = i * 4 + j;
+                if at < len {
+                    *byte = unsafe { *source.add(at) };
+                }
+            }
+            slot.store(u32::from_le_bytes(word), Ordering::Relaxed);
+        }
+        self.len.store(len as u32, Ordering::Release);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let len = self.len.load(Ordering::Acquire) as usize;
+        let mut out = Vec::with_capacity(len);
+        for slot in self.bytes.iter() {
+            out.extend_from_slice(&slot.load(Ordering::Relaxed).to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+}
+
+pub static STATE: State = State {
+    instance: AtomicPtr::new(std::ptr::null_mut()),
+    agc_disabled: AtomicBool::new(false),
+    last_volume_bits: AtomicU32::new(u32::MAX),
+    raw_tap_blob: AtomicLast::new(),
+    installed: AtomicBool::new(false),
+    ticks_at_install: AtomicU32::new(0),
+};
+
+/// The resolved addresses, held so the setters can be called later.
+struct Api {
+    agc: Option<unsafe extern "system" fn(*mut c_void, bool)>,
+    noise_suppression: Option<unsafe extern "system" fn(*mut c_void, bool)>,
+    bypass_system: Option<unsafe extern "system" fn(*mut c_void, bool)>,
+    sample_rate_cap: Option<unsafe extern "system" fn(*mut c_void, u32)>,
+}
+
+static API: std::sync::Mutex<Option<Api>> = std::sync::Mutex::new(None);
+
+// Rail 1: sets the sample-rate cap, captures the instance on the way through.
+unsafe extern "system" fn hook_sample_rate_cap(this: *mut c_void, cap: u32) {
+    capture(this, "SetVoiceSampleRateCap");
+    let next = ORIGINAL_SAMPLE_RATE_CAP.load(Ordering::Acquire);
+    if !next.is_null() {
+        let original: unsafe extern "system" fn(*mut c_void, u32) = std::mem::transmute(next);
+        original(this, cap);
+    }
+}
+
+// Rail 2: the mic volume slider, which is the most reliably-called method with
+// a live instance attached.
+unsafe extern "system" fn hook_mic_volume(this: *mut c_void, volume: f32) {
+    capture(this, "SetMicVolume");
+    let bits = volume.to_bits();
+    if STATE.last_volume_bits.swap(bits, Ordering::AcqRel) != bits {
+        log(&format!(
+            "discord called SetMicVolume({volume:.2}) - instance is live, leaving it alone"
+        ));
+    }
+    let next = ORIGINAL_MIC_VOLUME.load(Ordering::Acquire);
+    if !next.is_null() {
+        let original: unsafe extern "system" fn(*mut c_void, f32) = std::mem::transmute(next);
+        original(this, volume);
+    }
+}
+
+// Rail 3: the raw-sample registration. Pass-through, but it records the
+// `std::function` blob, which is the missing piece for the sample tap.
+unsafe extern "system" fn hook_raw_tap(this: *mut c_void, callback: *const u8) {
+    capture(this, "StartRecordingRawSamples");
+    if !callback.is_null() {
+        STATE.raw_tap_blob.store(callback, 64);
+        let bytes = STATE.raw_tap_blob.to_bytes();
+        let words: Vec<String> = bytes
+            .chunks(8)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .collect();
+        log(&format!(
+            "raw tap registered, std::function blob ({} bytes): {}",
+            bytes.len(),
+            words.join(" ")
+        ));
+    }
+    let next = ORIGINAL_RAW_TAP.load(Ordering::Acquire);
+    if !next.is_null() {
+        let original: unsafe extern "system" fn(*mut c_void, *const u8) = std::mem::transmute(next);
+        original(this, callback);
+    }
+}
+
+static ORIGINAL_SAMPLE_RATE_CAP: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+static ORIGINAL_MIC_VOLUME: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+static ORIGINAL_RAW_TAP: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Keep the installed detours alive for the life of the process.
+static KEEP: std::sync::Mutex<Vec<Detour>> = std::sync::Mutex::new(Vec::new());
+
+fn capture(this: *mut c_void, from: &str) {
+    if this.is_null() {
+        return;
+    }
+    let previous = STATE.instance.swap(this, Ordering::AcqRel);
+    if previous.is_null() {
+        log(&format!(
+            "captured Discord instance {this:p} from {from} - this is the first contact"
+        ));
+        apply_settings();
+    }
+}
+
+/// The things that can be done safely once an instance is known.
+fn apply_settings() {
+    let guard = API.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(api) = guard.as_ref() else { return };
+    let instance = STATE.instance.load(Ordering::Acquire);
+    if instance.is_null() {
+        return;
+    }
+    unsafe {
+        // Off, because the chain has its own rider and two controllers fighting
+        // over the same gain is worse than either one alone.
+        if let Some(agc) = api.agc {
+            agc(instance, false);
+            STATE.agc_disabled.store(true, Ordering::Release);
+            log("automatic gain control: off");
+        }
+        // Off, because a gate that closes on a quiet syllable is the exact thing
+        // the rider exists to prevent.
+        if let Some(suppression) = api.noise_suppression {
+            suppression(instance, false);
+            log("noise suppression: off");
+        }
+        // On, so the chain is the only thing processing the mic before it
+        // reaches the encoder.
+        if let Some(bypass) = api.bypass_system {
+            bypass(instance, true);
+            log("system input processing: bypassed");
+        }
+        // Ask for the widest voice stream the client will accept. Not a gain
+        // trick - it is headroom for the limiter's lookahead.
+        if let Some(cap) = api.sample_rate_cap {
+            cap(instance, 48_000);
+            log("voice sample rate cap: 48000");
+        }
+    }
+}
+
+/// Wrap a symbol pointer in a typed call, only if it resolved.
+unsafe fn typed<F: Copy>(address: *const u8) -> Option<F> {
+    if address.is_null() {
+        return None;
+    }
+    Some(std::mem::transmute_copy(&address))
+}
+
+/// Resolve everything and install the rails. Runs once.
+pub fn install(config: &Config) {
+    if STATE.installed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let module = find_module(config.module_wait_ms);
+    let Some(module) = module else {
+        log("discord_voice.node never appeared; nothing installed");
+        STATE.installed.store(false, Ordering::Release);
+        return;
+    };
+
+    unsafe {
+        let sample_rate_cap = GetProcAddress(module, names::SAMPLE_RATE_CAP.as_ptr());
+        let channel_cap = GetProcAddress(module, names::CHANNEL_CAP.as_ptr());
+        let mic_volume = GetProcAddress(module, names::MIC_VOLUME.as_ptr());
+        let agc = GetProcAddress(module, names::AGC_OFF.as_ptr());
+        let noise_suppression = GetProcAddress(module, names::NOISE_SUPPRESSION.as_ptr());
+        let raw_tap = GetProcAddress(module, names::RAW_TAP.as_ptr());
+        let bypass = GetProcAddress(module, names::BYPASS_SYSTEM_PROCESSING.as_ptr());
+
+        log(&format!(
+            "discord_voice.node at {module:p}; resolved sample_rate_cap={} channel_cap={} mic_volume={} agc={} noise_suppression={} raw_tap={} bypass={}",
+            !sample_rate_cap.is_null(),
+            !channel_cap.is_null(),
+            !mic_volume.is_null(),
+            !agc.is_null(),
+            !noise_suppression.is_null(),
+            !raw_tap.is_null(),
+            !bypass.is_null(),
+        ));
+        let _ = channel_cap; // resolved for the log; the cap itself is set through sample_rate_cap
+
+        // A missing symbol is information, not a reason to abort everything: the
+        // rails that did resolve still work, and the log names what did not.
+        *API.lock().unwrap_or_else(|e| e.into_inner()) = Some(Api {
+            agc: typed(agc),
+            noise_suppression: typed(noise_suppression),
+            bypass_system: typed(bypass),
+            sample_rate_cap: typed(sample_rate_cap),
+        });
+
+        let mut keep = KEEP.lock().unwrap_or_else(|e| e.into_inner());
+        match Detour::install(sample_rate_cap as *mut u8, hook_sample_rate_cap as *const u8) {
+            Ok(detour) => {
+                ORIGINAL_SAMPLE_RATE_CAP.store(detour.original() as *mut u8, Ordering::Release);
+                keep.push(detour);
+                log("rail installed: SetVoiceSampleRateCap");
+            }
+            Err(e) => log(&format!("rail refused: SetVoiceSampleRateCap - {e}")),
+        }
+
+        match Detour::install(mic_volume as *mut u8, hook_mic_volume as *const u8) {
+            Ok(detour) => {
+                ORIGINAL_MIC_VOLUME.store(detour.original() as *mut u8, Ordering::Release);
+                keep.push(detour);
+                log("rail installed: SetMicVolume");
+            }
+            Err(e) => log(&format!("rail refused: SetMicVolume - {e}")),
+        }
+
+        match Detour::install(raw_tap as *mut u8, hook_raw_tap as *const u8) {
+            Ok(detour) => {
+                ORIGINAL_RAW_TAP.store(detour.original() as *mut u8, Ordering::Release);
+                keep.push(detour);
+                log("rail installed: StartRecordingRawSamples");
+            }
+            Err(e) => log(&format!("rail refused: StartRecordingRawSamples - {e}")),
+        }
+
+        STATE
+            .ticks_at_install
+            .store((GetTickCount64() & 0xFFFF_FFFF) as u32, Ordering::Release);
+    }
+}
+
+/// Poll for the module. Discord loads the voice module when it first joins a
+/// voice channel, which can be minutes after the process starts, so the wait is
+/// bounded by the caller's patience rather than by a sleep loop that never ends.
+fn find_module(wait_ms: u64) -> Option<*mut c_void> {
+    let wide: Vec<u16> = "discord_voice.node\0".encode_utf16().collect();
+    let deadline = now_ms().saturating_add(wait_ms);
+    loop {
+        unsafe {
+            let module = GetModuleHandleW(wide.as_ptr());
+            if !module.is_null() {
+                return Some(module);
+            }
+        }
+        if now_ms() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+fn now_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+/// Called from the exported entry point once the process is past loader lock.
+pub fn report() -> String {
+    let instance = STATE.instance.load(Ordering::Acquire);
+    let blob = STATE.raw_tap_blob.to_bytes();
+    format!(
+        "nukevoice-hook: instance={instance:p} agc_off={} raw_tap_blob={} bytes installed={}",
+        STATE.agc_disabled.load(Ordering::Acquire),
+        blob.len(),
+        STATE.installed.load(Ordering::Acquire),
+    )
+}

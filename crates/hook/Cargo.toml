@@ -1,0 +1,20 @@
+[package]
+name = "nukevoice-hook"
+description = "An inline x64 detour engine that refuses to patch anything it cannot fully decode, plus the Discord voice hook built on top of it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nukevoice_hook"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "nukevoice-inject"
+path = "src/bin/inject.rs"
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["decoder", "encoder", "block_encoder", "std"] }
+nukevoice-core = { path = "../core" }
+nukevoice-scan = { path = "../scan" }

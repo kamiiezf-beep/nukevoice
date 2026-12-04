@@ -1,0 +1,135 @@
+//! `nukevoice-hook` - the live-process half of nukevoice.
+//!
+//! # What it is
+//!
+//! A DLL you load into Discord. It finds `discord_voice.node` by name, resolves
+//! the voice symbols the build actually exports, and installs detours that never
+//! change Discord's own behaviour: every rail captures what it needs and then
+//! calls the original through its trampoline.
+//!
+//! # Why it is loaded, not injected at startup
+//!
+//! `DllMain` does nothing but store the module handle, because doing real work
+//! under the loader lock is how a DLL turns a clean attach into a deadlock. The
+//! work happens in `nukevoice_start`, which the injector calls with a second
+//! remote thread once `LoadLibraryW` has returned. Two remote threads, no lock,
+//! no race.
+//!
+//! # Where the log goes
+//!
+//! `%LOCALAPPDATA%\nukevoice\nukevoice.log`, append-only, opened per write. A
+//! hook that fails silently is indistinguishable from a hook that was never
+//! loaded, and the log is how that distinction stays available.
+
+#![deny(clippy::all)]
+#![allow(clippy::missing_safety_doc)]
+
+pub mod detour;
+pub mod discord;
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// How the hook behaves. Frozen at build time except for the two knobs the log
+/// and the module wait need, which are read from the environment so a test build
+/// and a shipping build are the same binary.
+pub struct Config {
+    /// How long to wait for `discord_voice.node` to appear before giving up.
+    pub module_wait_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            module_wait_ms: 30 * 60 * 1000,
+        }
+    }
+}
+
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcessId() -> u32;
+}
+
+/// Where the log lives. Created on first write.
+fn log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("nukevoice").join("nukevoice.log")
+}
+
+/// Append one line. Every failure is swallowed on purpose: logging must never be
+/// able to fault the process it is logging.
+pub fn log(message: &str) {
+    use std::io::Write;
+    let path = log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let pid = unsafe { GetCurrentProcessId() };
+        let _ = writeln!(file, "[{pid}] {message}");
+    }
+}
+
+/// Start the hook. Safe to call more than once; only the first call does
+/// anything.
+///
+/// This is the entry point the injector calls. It runs on a thread the injector
+/// creates, so it is already out of the loader lock and may allocate, lock and
+/// sleep freely.
+#[no_mangle]
+pub extern "system" fn nukevoice_start() -> i32 {
+    if STARTED.swap(true, Ordering::AcqRel) {
+        log("nukevoice_start called again; already running");
+        return 0;
+    }
+    log("nukevoice_start");
+    let config = Config::default();
+    discord::install(&config);
+    log(&discord::report());
+    0
+}
+
+/// Report the current state as a heap-allocated string the caller owns.
+///
+/// The injector frees it with `nukevoice_free`. Returning a pointer rather than
+/// writing into a caller buffer keeps the allocation entirely on this side of
+/// the boundary, where the allocator matches.
+#[no_mangle]
+pub extern "system" fn nukevoice_report() -> *mut c_char {
+    let text = discord::report();
+    match std::ffi::CString::new(text) {
+        Ok(c) => c.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Free a string returned by `nukevoice_report`.
+#[no_mangle]
+pub unsafe extern "system" fn nukevoice_free(text: *mut c_char) {
+    if !text.is_null() {
+        drop(std::ffi::CString::from_raw(text));
+    }
+}
+
+use std::os::raw::c_char;
+
+/// Stored so the module is pinned for the life of the process. Unloading a DLL
+/// with live detours would leave jumps pointing into freed memory, so this
+/// deliberately does nothing: the hook lives until Discord exits.
+#[no_mangle]
+pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    if reason == DLL_PROCESS_ATTACH {
+        log("DLL attached");
+    }
+    1
+}

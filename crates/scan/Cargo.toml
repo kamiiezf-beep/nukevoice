@@ -1,0 +1,12 @@
+[package]
+name = "nukevoice-scan"
+description = "A read-only PE reader for finding Discord's exported voice symbols and function boundaries by name, without a single hardcoded offset."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nukevoice_scan"
+path = "src/lib.rs"
+
+[dependencies]
