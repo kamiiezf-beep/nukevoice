@@ -197,6 +197,43 @@ than in the example, so the renderer and the published table are computed by the
 same code. A metric with two implementations is a metric that will disagree with
 itself eventually.
 
+## Recording what actually ships
+
+`Ctrl+Shift+R` starts and stops a WAV capture. It records the PCM buffer that is
+one instruction away from `opus_encode`, which is the only recording that answers
+"what did the other side hear": post-DSP, pre-encode, at the encoder's own rate
+and channel count. With the chain bypassed it is the untouched mic frame, so the
+same key is also the A/B.
+
+```
+%LOCALAPPDATA%\nukevoice\recordings\nukevoice-20261204-183012.wav
+```
+
+16-bit PCM, 48 kHz, channels as the encoder is being handed them. The Status tab
+grows a `recording` row - elapsed seconds, the file name, and a dropped-frame
+count that should be zero.
+
+Why it taps there instead of `StartRecordingRawSamples`: that export takes an
+MSVC `std::function`, 64 bytes of implementation-defined layout that Discord
+calls later. Synthesising one from Rust is a guess, and a wrong guess inside a
+live voice engine drops somebody's call. The PCM buffer the encoder is about to
+read has no ABI in question at all.
+
+The audio thread never touches the disk. `push` is one atomic load when idle;
+while recording it `try_lock`s a fixed-capacity ring, copies, and returns. A
+contended lock costs one frame and increments the dropped count rather than
+blocking the audio thread. A writer thread drains the ring every 20 ms, does all
+the allocation, and patches the two RIFF sizes on stop - which is why the file is
+playable while it is still being written, and complete if the renderer is killed.
+
+The ring refuses a chunk whole rather than truncating it. A partial frame would
+shear the channel interleave for the rest of the file, and a recording that is
+subtly wrong is worse than one with a visible gap.
+
+Ceilings: 2 s of ring, 30 minutes per file (~345 MB at 48 kHz stereo), and a
+write error stops the capture instead of spinning. The log gets one line at start
+and one at stop with the sample count, the dropped count and the path.
+
 ## Symbol resolution, not offsets
 
 Every Discord voice hook you can find carries a hardcoded offset. They work
@@ -294,9 +331,11 @@ of this file). The tab strip is clickable; the active tab is remembered for the
 life of the window.
 
 `Ctrl+Shift+N` summons the panel from anywhere, with `Ctrl+Alt+N` as the fallback
-when the first combination belongs to another overlay. The key is registered on a
-dedicated thread with a null window, so it does not need the panel to exist and
-works after the window was closed. A renderer process is never allowed to call
+when the first combination belongs to another overlay. `Ctrl+Shift+R` starts and
+stops a recording - a separate registration, so losing one key never costs the
+other. Both are registered on a dedicated thread with a null window, so neither
+needs the panel to exist and both work after the window was closed. A renderer
+process is never allowed to call
 `SetForegroundWindow` for itself, so the panel is raised with a topmost round trip
 instead: visible, but not pinned above everything.
 

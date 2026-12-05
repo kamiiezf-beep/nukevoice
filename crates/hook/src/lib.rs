@@ -33,6 +33,7 @@ pub mod napi;
 pub mod opus;
 pub mod panel;
 pub mod pattern;
+pub mod recorder;
 pub mod settings;
 pub mod turbo;
 

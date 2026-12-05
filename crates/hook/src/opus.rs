@@ -128,6 +128,19 @@ fn forward_encode(
     unsafe { call(st, pcm, frame_size, data, max_bytes) }
 }
 
+/// Hand the exact samples the encoder is about to see to the recorder.
+///
+/// Called on the audio thread, so the idle path is one atomic load and the slice
+/// is only built when a recording is armed. Nothing here allocates, blocks or
+/// touches the filesystem - `recorder` puts that on its own thread.
+#[inline]
+unsafe fn tap(pcm: *const i16, samples: usize) {
+    if samples == 0 || pcm.is_null() || !crate::recorder::active() {
+        return;
+    }
+    crate::recorder::push(std::slice::from_raw_parts(pcm, samples));
+}
+
 /// Copy the frame, run the chain, and encode the copy.
 ///
 /// Returns `None` when the frame must be forwarded untouched, which keeps the
@@ -164,6 +177,7 @@ unsafe fn process_frame(
         std::ptr::copy_nonoverlapping(pcm, window.as_mut_ptr(), total);
         chain.process(window, channels, &settings);
         PROCESSED.fetch_add(1, Ordering::Relaxed);
+        tap(window.as_ptr(), total);
         Some(forward_encode(original, st, window.as_ptr(), frame_size, data, max_bytes))
     })
 }
@@ -217,7 +231,13 @@ unsafe fn opus_encode_body(
     let channels = CHANNELS.load(Ordering::Relaxed).clamp(1, crate::dsp::MAX_CHANNELS as u32) as usize;
     let result = match process_frame(original, st, pcm, frame_size, data, max_bytes, channels) {
         Some(result) => result,
-        None => forward_encode(original, st, pcm, frame_size, data, max_bytes),
+        None => {
+            // The chain did not touch this frame, so what the encoder is about
+            // to see is the caller's buffer. Recording taps the same samples
+            // either way, which is the point: the file is what went out.
+            tap(pcm, (frame_size.max(0) as usize).saturating_mul(channels));
+            forward_encode(original, st, pcm, frame_size, data, max_bytes)
+        }
     };
     if result > 0 {
         let total = ENCODED_BYTES.fetch_add(result as u64, Ordering::Relaxed) + result as u64;

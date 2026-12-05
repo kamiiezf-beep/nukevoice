@@ -447,6 +447,11 @@ unsafe fn raise(hwnd: Hwnd) {
 /// used a null window - so this costs one thread and no window at all.
 const HOTKEY_ID: i32 = 0x4E56;
 const VK_N: u32 = 0x4E;
+/// The recorder key. A separate id so one registration failing cannot shadow
+/// the other - hotkey ids are per-thread-queue, and a taken combination fails
+/// at `RegisterHotKey`, not at the message.
+const RECORD_HOTKEY_ID: i32 = 0x4E57;
+const VK_R: u32 = 0x52;
 const MOD_ALT: u32 = 0x0001;
 const MOD_CONTROL: u32 = 0x0002;
 const MOD_SHIFT: u32 = 0x0004;
@@ -492,6 +497,18 @@ pub fn summon() {
                 "panel: Ctrl+Shift+N was taken, Ctrl+Alt+N summons the panel"
             });
 
+            let record = RegisterHotKey(
+                std::ptr::null_mut(),
+                RECORD_HOTKEY_ID,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                VK_R,
+            );
+            crate::log(if record != 0 {
+                "panel: Ctrl+Shift+R starts and stops a recording"
+            } else {
+                "panel: Ctrl+Shift+R is taken; the recorder has no key"
+            });
+
             let mut msg = Msg {
                 hwnd: std::ptr::null_mut(),
                 message: 0,
@@ -506,14 +523,37 @@ pub fn summon() {
                 if result <= 0 {
                     break;
                 }
-                if msg.message == WM_HOTKEY && msg.wparam as i32 == HOTKEY_ID {
-                    show();
+                if msg.message == WM_HOTKEY {
+                    match msg.wparam as i32 {
+                        HOTKEY_ID => show(),
+                        RECORD_HOTKEY_ID => toggle_recording(),
+                        _ => {}
+                    }
                 }
             }
             UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+            UnregisterHotKey(std::ptr::null_mut(), RECORD_HOTKEY_ID);
             SUMMON_THREAD.store(false, Ordering::Release);
         })
         .ok();
+}
+
+/// Start or stop the WAV tap.
+///
+/// Runs on the hotkey thread, not the paint thread, so the join at the end of a
+/// recording cannot stall a frame. The header is written with the shape the
+/// encoder is actually being handed - the same statics the chain reads, not a
+/// guess from the frame size.
+fn toggle_recording() {
+    let channels = opus::channels().clamp(1, crate::dsp::MAX_CHANNELS as u32) as u16;
+    let sample_rate = opus::status().sample_rate.max(1);
+    match crate::recorder::toggle(sample_rate, channels) {
+        Ok(true) => crate::log(&format!(
+            "recorder: writing {sample_rate} Hz, {channels} ch - Ctrl+Shift+R stops it"
+        )),
+        Ok(false) => {}
+        Err(e) => crate::log(&format!("recorder: could not start: {e}")),
+    }
 }
 
 /// Create the panel on its own thread. Returns immediately.
@@ -1045,9 +1085,18 @@ fn status_tab(canvas: &Canvas, area: Rect) {
             } else {
                 // The mode belongs on this row: it is the one line that tells a
                 // user whether `.text` was written or a debug register was armed.
+                // The full symbol name does not fit beside it, and a clipped
+                // value reads as a different answer ("code via breakpoint"), so
+                // the short library name carries the identification and the log
+                // and Copy report carry the whole thing.
+                let short = if encoder.which.starts_with("libopus") {
+                    "libopus"
+                } else {
+                    "webrtc"
+                };
                 format!(
-                    "{} via {} @ rva 0x{:X}",
-                    encoder.which,
+                    "{} via {} @ 0x{:X}",
+                    short,
                     encoder.mode.as_str(),
                     encoder.target - snapshot.module_base
                 )
@@ -1084,6 +1133,11 @@ fn status_tab(canvas: &Canvas, area: Rect) {
                 n => format!("{n} byte std::function"),
             },
             snapshot.blob_len > 0,
+        ),
+        (
+            "recording".to_string(),
+            crate::recorder::describe(),
+            crate::recorder::active(),
         ),
         (
             "uptime".to_string(),
@@ -1973,8 +2027,22 @@ mod tests {
     }
 
     #[test]
-    fn the_effects_rows_fit_inside_the_content_area() {
+    fn the_status_rows_fit_inside_the_content_area() {
         let client = client();
+        let content_height = client.bottom - FOOTER_HEIGHT - (HEADER_HEIGHT + TAB_HEIGHT + 8);
+        // Nine status rows, then the "one-click voice" label and its segmented
+        // control. A row added to `status_tab` without this number is how the
+        // last one ends up under the footer.
+        let rows = 9;
+        let needed = 6 + rows * (ROW + 2) + 6 + 20 + 26;
+        assert!(
+            needed <= content_height,
+            "status tab needs {needed} px, has {content_height}"
+        );
+    }
+
+    #[test]
+    fn the_effects_rows_fit_inside_the_content_area() {        let client = client();
         let content_height = client.bottom - FOOTER_HEIGHT - (HEADER_HEIGHT + TAB_HEIGHT + 8);
         // Ten rows plus the two-pixel gap between them.
         let needed = 10 * (ROW + 2) + 4;

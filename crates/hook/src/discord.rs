@@ -276,6 +276,11 @@ fn capture(this: *mut c_void, from: &str) {
             "captured Discord instance {this:p} from {from} - this is the first contact"
         ));
         apply_settings();
+        // The startup summary is printed before any call, so its `instance=0x0`
+        // is honest about the moment and useless about the session. Print it
+        // again now that the pointer is real, because that is the state a
+        // support question is actually about.
+        log(&report());
     }
 }
 
